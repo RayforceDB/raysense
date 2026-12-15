@@ -157,6 +157,7 @@ pub fn remove_file(report: &ScanReport, file_path: &str) -> Result<ScanReport, S
             caller_function: new_caller,
             target: call.target.clone(),
             line: call.line,
+            method_receiver: call.method_receiver,
         });
     }
 
@@ -590,6 +591,7 @@ mod tests {
             caller_function: Some(1),
             target: "c_util".to_string(),
             line: 5,
+            method_receiver: false,
         }];
         let call_edges = vec![CallEdgeFact {
             edge_id: 0,

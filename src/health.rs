@@ -2113,24 +2113,93 @@ fn cycle_components(
     report: &ScanReport,
     adjacency: &HashMap<usize, Vec<usize>>,
 ) -> Vec<Vec<String>> {
-    let mut cycles = Vec::new();
-    for file in &report.files {
-        let mut stack = adjacency.get(&file.file_id).cloned().unwrap_or_default();
-        let mut seen = HashSet::new();
-        while let Some(next) = stack.pop() {
-            if next == file.file_id {
-                cycles.push(vec![file.path.to_string_lossy().into_owned()]);
-                break;
-            }
-            if seen.insert(next) {
-                if let Some(children) = adjacency.get(&next) {
-                    stack.extend(children);
+    let path_of: HashMap<usize, String> = report
+        .files
+        .iter()
+        .map(|file| (file.file_id, file.path.to_string_lossy().into_owned()))
+        .collect();
+    let mut cycles: Vec<Vec<String>> =
+        strongly_connected_components(report.files.iter().map(|file| file.file_id), adjacency)
+            .into_iter()
+            .filter(|component| component.len() > 1)
+            .map(|component| {
+                let mut paths: Vec<String> = component
+                    .iter()
+                    .filter_map(|file_id| path_of.get(file_id).cloned())
+                    .collect();
+                paths.sort();
+                paths
+            })
+            .collect();
+    cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    cycles.truncate(20);
+    cycles
+}
+
+/// Iterative Tarjan: every strongly connected component of the graph,
+/// singletons included.
+fn strongly_connected_components(
+    nodes: impl IntoIterator<Item = usize>,
+    adjacency: &HashMap<usize, Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut index: HashMap<usize, usize> = HashMap::new();
+    let mut lowlink: HashMap<usize, usize> = HashMap::new();
+    let mut on_stack: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut components = Vec::new();
+    let mut next_index = 0usize;
+    let empty: Vec<usize> = Vec::new();
+
+    for start in nodes {
+        if index.contains_key(&start) {
+            continue;
+        }
+        // (node, position of the next child to visit)
+        let mut work: Vec<(usize, usize)> = vec![(start, 0)];
+        index.insert(start, next_index);
+        lowlink.insert(start, next_index);
+        next_index += 1;
+        stack.push(start);
+        on_stack.insert(start);
+
+        while let Some(&mut (node, ref mut child_pos)) = work.last_mut() {
+            let children = adjacency.get(&node).unwrap_or(&empty);
+            if *child_pos < children.len() {
+                let child = children[*child_pos];
+                *child_pos += 1;
+                if let std::collections::hash_map::Entry::Vacant(entry) = index.entry(child) {
+                    entry.insert(next_index);
+                    lowlink.insert(child, next_index);
+                    next_index += 1;
+                    stack.push(child);
+                    on_stack.insert(child);
+                    work.push((child, 0));
+                } else if on_stack.contains(&child) {
+                    let low = lowlink[&node].min(index[&child]);
+                    lowlink.insert(node, low);
                 }
+                continue;
+            }
+
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                let low = lowlink[&parent].min(lowlink[&node]);
+                lowlink.insert(parent, low);
+            }
+            if lowlink[&node] == index[&node] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack.remove(&member);
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
             }
         }
     }
-    cycles.truncate(20);
-    cycles
+    components
 }
 
 fn distribution_entropy(counts: &[usize]) -> (f64, f64) {
@@ -5142,6 +5211,49 @@ extensions = ["min"]
     }
 
     #[test]
+    fn groups_cycle_members_into_one_component() {
+        let files = vec![
+            file(0, "src/a.rs"),
+            file(1, "src/b.rs"),
+            file(2, "src/c.rs"),
+            file(3, "src/d.rs"),
+        ];
+        // a <-> b, c -> a (outside the cycle), d isolated.
+        let imports = vec![
+            import(0, 0, Some(1), ImportResolution::Local),
+            import(1, 1, Some(0), ImportResolution::Local),
+            import(2, 2, Some(0), ImportResolution::Local),
+        ];
+        let graph = compute_graph_metrics(&files, &imports);
+        let report = ScanReport {
+            snapshot: SnapshotFact {
+                snapshot_id: "test".to_string(),
+                root: PathBuf::from("."),
+                file_count: files.len(),
+                function_count: 0,
+                import_count: imports.len(),
+                call_count: 0,
+            },
+            files,
+            functions: Vec::new(),
+            entry_points: Vec::new(),
+            imports,
+            calls: Vec::new(),
+            call_edges: Vec::new(),
+            types: Vec::new(),
+            trait_impls: Vec::new(),
+            graph,
+        };
+
+        let health = compute_health(&report);
+
+        assert_eq!(
+            health.metrics.architecture.cycles,
+            vec![vec!["src/a.rs".to_string(), "src/b.rs".to_string()]]
+        );
+    }
+
+    #[test]
     fn flags_production_dependencies_on_test_paths() {
         let files = vec![file(0, "src/a.c"), file(1, "test/test.h")];
         let imports = vec![import(0, 0, Some(1), ImportResolution::Local)];
@@ -5832,6 +5944,7 @@ order = 2
             caller_function,
             target: target.to_string(),
             line: 1,
+            method_receiver: false,
         }
     }
 

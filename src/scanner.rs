@@ -31,7 +31,7 @@ use crate::profile::ProjectProfile;
 use ignore::WalkBuilder;
 use libloading::Library;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
@@ -90,6 +90,7 @@ pub fn scan_path_with_config(
     let mut entry_points = Vec::new();
     let mut imports = Vec::new();
     let mut calls = Vec::new();
+    let mut method_scope = RustMethodScope::default();
     let mut types: Vec<TypeFact> = Vec::new();
     let mut trait_impls: Vec<TraitImplFact> = Vec::new();
 
@@ -184,6 +185,9 @@ pub fn scan_path_with_config(
             function.function_id = functions.len();
             functions.push(function.clone());
         }
+        if matches!(language, Language::Rust) {
+            method_scope.collect(file_id, &content, &file_functions);
+        }
 
         let mut file_entry_points = extract_entry_points(
             file_id,
@@ -259,7 +263,7 @@ pub fn scan_path_with_config(
     let alias_map = build_alias_map(&root, &config);
     apply_alias_rewrites(&mut imports, &files, &alias_map);
     resolve_imports(&files, &mut imports, &config, &workspace);
-    let call_edges = resolve_call_edges(&files, &functions, &calls);
+    let call_edges = resolve_call_edges(&files, &functions, &calls, &method_scope);
 
     let snapshot_id = snapshot_id(&files);
     let graph = compute_graph_metrics(&files, &imports);
@@ -1829,6 +1833,7 @@ fn extract_plugin_calls(
                     caller_function: enclosing_function(functions, idx + 1),
                     target: token.to_string(),
                     line: idx + 1,
+                    method_receiver: false,
                 });
             }
         }
@@ -1974,10 +1979,8 @@ fn leading_spaces(line: &str) -> usize {
 
 fn extract_imports(file_id: usize, language: Language, content: &str) -> Vec<ImportFact> {
     match language {
-        Language::Rust => {
-            extract_tree_sitter_imports(file_id, content, tree_sitter_rust::LANGUAGE.into())
-                .unwrap_or_else(|| extract_rust_imports(file_id, content))
-        }
+        Language::Rust => extract_tree_sitter_rust_imports(file_id, content)
+            .unwrap_or_else(|| extract_rust_imports(file_id, content)),
         Language::Python => {
             extract_tree_sitter_imports(file_id, content, tree_sitter_python::LANGUAGE.into())
                 .unwrap_or_else(|| extract_python_imports(file_id, content))
@@ -2106,6 +2109,58 @@ fn collect_tree_sitter_imports(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_tree_sitter_imports(file_id, content, child, imports);
+    }
+}
+
+/// Rust imports: `use` / `mod` declarations plus fully qualified
+/// `crate::...` paths written inline (`crate::b::X`, `crate::b::make()`),
+/// which create a module dependency without any `use` line.
+fn extract_tree_sitter_rust_imports(file_id: usize, content: &str) -> Option<Vec<ImportFact>> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(content, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+
+    let mut imports = Vec::new();
+    collect_tree_sitter_imports(file_id, content, root, &mut imports);
+    let mut seen: HashSet<String> = imports.iter().map(|import| import.target.clone()).collect();
+    collect_rust_path_imports(file_id, content, root, &mut seen, &mut imports);
+    Some(imports)
+}
+
+fn collect_rust_path_imports(
+    file_id: usize,
+    content: &str,
+    node: Node<'_>,
+    seen: &mut HashSet<String>,
+    imports: &mut Vec<ImportFact>,
+) {
+    match node.kind() {
+        // Already covered by `use` extraction.
+        "use_declaration" => return,
+        "scoped_identifier" | "scoped_type_identifier" => {
+            if let Some(text) = node_text(content, node) {
+                let target: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+                if target.starts_with("crate::") {
+                    if seen.insert(target.clone()) {
+                        imports.push(new_import(file_id, &target, "path"));
+                    }
+                    // Outermost path only; its `path` child is a prefix.
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_rust_path_imports(file_id, content, child, seen, imports);
     }
 }
 
@@ -2362,6 +2417,7 @@ fn collect_tree_sitter_calls(
                 caller_function: enclosing_function(functions, line),
                 target,
                 line,
+                method_receiver: rust_method_receiver(content, node),
             });
         }
     }
@@ -2380,6 +2436,28 @@ fn call_target(content: &str, node: Node<'_>) -> Option<String> {
         }
         _ => last_identifier(content, function),
     }
+}
+
+/// True for a Rust method call (`recv.name(..)`) whose receiver is not
+/// plain `self`. Rust's `field_expression` names its receiver `value`;
+/// C/C++ `field_expression` uses `argument`, so this stays Rust-only.
+fn rust_method_receiver(content: &str, node: Node<'_>) -> bool {
+    let Some(mut function) = node.child_by_field_name("function") else {
+        return false;
+    };
+    if function.kind() == "generic_function" {
+        let Some(inner) = function.child_by_field_name("function") else {
+            return false;
+        };
+        function = inner;
+    }
+    if function.kind() != "field_expression" {
+        return false;
+    }
+    function
+        .child_by_field_name("value")
+        .and_then(|value| node_text(content, value))
+        .is_some_and(|value| value != "self")
 }
 
 fn enclosing_function(functions: &[FunctionFact], line: usize) -> Option<usize> {
@@ -3247,10 +3325,127 @@ fn resolve_imports(
     }
 }
 
+/// Rust-only hints for resolving method calls (`recv.name(..)`) whose
+/// receiver type is unknown.
+#[derive(Debug, Default)]
+struct RustMethodScope {
+    /// function_id -> names that own the method: the `impl` target type
+    /// and trait (`impl Tr for T` -> [T, Tr]), or the enclosing trait.
+    owners: HashMap<usize, Vec<String>>,
+    /// file_id -> type-like names (type identifiers and capitalised
+    /// identifiers) the file mentions anywhere.
+    mentions: HashMap<usize, HashSet<String>>,
+}
+
+impl RustMethodScope {
+    /// A method is reachable from `caller_file` when it lives in that
+    /// file, or when the file names the method's owning type or trait.
+    fn is_visible(&self, functions: &[FunctionFact], caller_file: usize, candidate: usize) -> bool {
+        let Some(function) = functions.get(candidate) else {
+            return false;
+        };
+        if function.file_id == caller_file {
+            return true;
+        }
+        let (Some(owners), Some(mentions)) =
+            (self.owners.get(&candidate), self.mentions.get(&caller_file))
+        else {
+            return false;
+        };
+        owners.iter().any(|owner| mentions.contains(owner))
+    }
+
+    fn collect(&mut self, file_id: usize, content: &str, functions: &[FunctionFact]) {
+        let mut parser = Parser::new();
+        if parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .is_err()
+        {
+            return;
+        }
+        let Some(tree) = parser.parse(content, None) else {
+            return;
+        };
+        let mut owners_by_line: HashMap<usize, Vec<String>> = HashMap::new();
+        let mentions = self.mentions.entry(file_id).or_default();
+        collect_rust_method_scope(
+            content,
+            tree.root_node(),
+            &[],
+            &mut owners_by_line,
+            mentions,
+        );
+        for function in functions {
+            if let Some(owners) = owners_by_line.get(&function.start_line) {
+                self.owners.insert(function.function_id, owners.clone());
+            }
+        }
+    }
+}
+
+fn collect_rust_method_scope(
+    content: &str,
+    node: Node<'_>,
+    owners: &[String],
+    owners_by_line: &mut HashMap<usize, Vec<String>>,
+    mentions: &mut HashSet<String>,
+) {
+    let mut nested_owners = None;
+    match node.kind() {
+        "impl_item" => {
+            let generic_params = rust_impl_generic_param_names(content, node);
+            let mut names = Vec::new();
+            if let Some(name) = node
+                .child_by_field_name("type")
+                .and_then(|ty| rust_impl_target_name(content, ty))
+                .filter(|name| !generic_params.contains(name))
+            {
+                names.push(name);
+            }
+            if let Some(name) = node
+                .child_by_field_name("trait")
+                .and_then(|tr| rust_impl_target_name(content, tr))
+            {
+                names.push(name);
+            }
+            nested_owners = Some(names);
+        }
+        "trait_item" => {
+            nested_owners = Some(
+                node.child_by_field_name("name")
+                    .and_then(|name| node_text(content, name))
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        "function_item" if !owners.is_empty() => {
+            owners_by_line.insert(node.start_position().row + 1, owners.to_vec());
+            // Items nested in a method body are not methods of the owner.
+            nested_owners = Some(Vec::new());
+        }
+        "function_item" => nested_owners = Some(Vec::new()),
+        "type_identifier" | "identifier" => {
+            if let Some(text) = node_text(content, node) {
+                if text.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+                    mentions.insert(text);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let owners = nested_owners.as_deref().unwrap_or(owners);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_rust_method_scope(content, child, owners, owners_by_line, mentions);
+    }
+}
+
 fn resolve_call_edges(
     files: &[FileFact],
     functions: &[FunctionFact],
     calls: &[CallFact],
+    method_scope: &RustMethodScope,
 ) -> Vec<CallEdgeFact> {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for function in functions {
@@ -3267,6 +3462,22 @@ fn resolve_call_edges(
         };
         let Some(callees) = by_name.get(call.target.as_str()) else {
             continue;
+        };
+        let scoped;
+        let callees = if call.method_receiver {
+            // The receiver's type is unknown (`v.push(1)` may well be
+            // `Vec::push`), so only trust methods the caller's file can
+            // plausibly reach, and never the caller itself (`self.0.push(v)`
+            // inside `fn push` delegates to the inner value).
+            scoped = callees
+                .iter()
+                .copied()
+                .filter(|candidate| *candidate != caller_function)
+                .filter(|candidate| method_scope.is_visible(functions, call.file_id, *candidate))
+                .collect::<Vec<_>>();
+            &scoped
+        } else {
+            callees
         };
         let Some(callee_function) = resolve_call_target(files, functions, caller_function, callees)
         else {
@@ -5038,9 +5249,10 @@ int run(void) {
             caller_function: Some(0),
             target: "load".to_string(),
             line: 2,
+            method_receiver: false,
         }];
 
-        let edges = resolve_call_edges(&files, &functions, &calls);
+        let edges = resolve_call_edges(&files, &functions, &calls, &RustMethodScope::default());
 
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].call_id, 9);
@@ -5065,9 +5277,10 @@ int run(void) {
             caller_function: Some(0),
             target: "load".to_string(),
             line: 2,
+            method_receiver: false,
         }];
 
-        let edges = resolve_call_edges(&files, &functions, &calls);
+        let edges = resolve_call_edges(&files, &functions, &calls, &RustMethodScope::default());
 
         assert!(edges.is_empty());
     }
@@ -5089,9 +5302,10 @@ int run(void) {
             caller_function: Some(0),
             target: "load".to_string(),
             line: 2,
+            method_receiver: false,
         }];
 
-        let edges = resolve_call_edges(&files, &functions, &calls);
+        let edges = resolve_call_edges(&files, &functions, &calls, &RustMethodScope::default());
 
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].callee_function, 1);
@@ -5115,9 +5329,10 @@ int run(void) {
             caller_function: Some(0),
             target: "load".to_string(),
             line: 2,
+            method_receiver: false,
         }];
 
-        let edges = resolve_call_edges(&files, &functions, &calls);
+        let edges = resolve_call_edges(&files, &functions, &calls, &RustMethodScope::default());
 
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].callee_function, 1);
@@ -5858,6 +6073,93 @@ int run(void) {
             .find(|t| t.line == 2)
             .expect("table type on line 2");
         assert_eq!(table.name, "T-Small");
+    }
+
+    #[test]
+    fn rust_inline_crate_paths_count_as_imports() {
+        let content = "use crate::a::Y;\n\
+                       pub fn make() -> crate::b::X { crate::b::X }\n\
+                       pub fn run() { crate::c::go(); crate::c::go(); }\n";
+        let imports = extract_imports(0, Language::Rust, content);
+        let targets: Vec<(&str, &str)> = imports
+            .iter()
+            .map(|import| (import.target.as_str(), import.kind.as_str()))
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                ("crate::a::Y", "use"),
+                ("crate::b::X", "path"),
+                ("crate::c::go", "path"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_inline_crate_path_closes_module_cycle() {
+        let dir = temp_scan_root("rust-path-cycle");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "mod a;\nmod b;\n").unwrap();
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "pub struct Y;\npub fn make() -> crate::b::X { crate::b::X }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/b.rs"),
+            "use crate::a::Y;\npub struct X;\npub fn take(_y: Y) {}\n",
+        )
+        .unwrap();
+        let report = scan_path(&dir).expect("scan succeeds");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(report.graph.cycle_count, 2);
+    }
+
+    #[test]
+    fn rust_method_calls_do_not_resolve_to_unrelated_types() {
+        let dir = temp_scan_root("rust-method-calls");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "mod a;\nmod b;\nmod c;\n").unwrap();
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "pub struct Y;\npub struct Stack(Vec<u8>);\nimpl Stack {\n    \
+             fn push(&mut self, v: u8) { self.0.push(v); }\n}\n",
+        )
+        .unwrap();
+        // Imports `a` (for `Y`) but its `push` calls are `Vec::push`.
+        std::fs::write(
+            dir.join("src/b.rs"),
+            "use crate::a::Y;\npub fn take(_y: Y) {}\npub fn fill() -> Vec<u32> {\n    \
+             let mut v = Vec::new();\n    v.push(1);\n    v.push(2);\n    v.push(3);\n    v\n}\n",
+        )
+        .unwrap();
+        // Names `Stack`, so its `push` call is attributed to `Stack::push`.
+        std::fs::write(
+            dir.join("src/c.rs"),
+            "use crate::a::Stack;\npub fn feed(s: &mut Stack) { s.push(7); }\n",
+        )
+        .unwrap();
+        let report = scan_path(&dir).expect("scan succeeds");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let push = report
+            .functions
+            .iter()
+            .find(|function| function.name == "push")
+            .expect("Stack::push extracted");
+        let feed = report
+            .functions
+            .iter()
+            .find(|function| function.name == "feed")
+            .expect("feed extracted");
+        let callers: Vec<usize> = report
+            .call_edges
+            .iter()
+            .filter(|edge| edge.callee_function == push.function_id)
+            .map(|edge| edge.caller_function)
+            .collect();
+        assert_eq!(callers, vec![feed.function_id]);
     }
 
     /// Run a full scan against a single in-memory `.rfl` file so the test

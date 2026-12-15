@@ -177,6 +177,13 @@ pub struct CallFact {
     pub caller_function: Option<usize>,
     pub target: String,
     pub line: usize,
+    /// True for a Rust method call on a receiver other than plain
+    /// `self` (`v.push(1)`, `self.0.push(1)`). The receiver's type is
+    /// unknown, so such a call only resolves to a function in the
+    /// caller's own file or a file it imports, and never to the calling
+    /// function itself.
+    #[serde(default)]
+    pub method_receiver: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
