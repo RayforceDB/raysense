@@ -2116,6 +2116,11 @@ fn collect_tree_sitter_imports(
 /// written inline (`crate::b::X`, `super::b::make()`, `self::sub::f()`),
 /// which create a module dependency without any `use` line. They are
 /// resolved exactly like the equivalent `use` line.
+///
+/// `self::` / `super::` targets are recorded relative to the *file's*
+/// module: inside an inline `mod tests { .. }`, `super::b` is rewritten
+/// to `self::b` (the file module's child `b`) and `super::super::b` to
+/// `super::b`, so resolution against the file path stays correct.
 fn extract_tree_sitter_rust_imports(file_id: usize, content: &str) -> Option<Vec<ImportFact>> {
     let mut parser = Parser::new();
     parser
@@ -2128,26 +2133,98 @@ fn extract_tree_sitter_rust_imports(file_id: usize, content: &str) -> Option<Vec
     }
 
     let mut imports = Vec::new();
-    collect_tree_sitter_imports(file_id, content, root, &mut imports);
+    collect_rust_decl_imports(file_id, content, root, &mut Vec::new(), &mut imports);
     let mut seen: HashSet<String> = imports.iter().map(|import| import.target.clone()).collect();
-    collect_rust_path_imports(file_id, content, root, &mut seen, &mut imports);
+    collect_rust_path_imports(
+        file_id,
+        content,
+        root,
+        &mut Vec::new(),
+        &mut seen,
+        &mut imports,
+    );
     Some(imports)
+}
+
+/// `use` and `mod` declarations. `inline` is the stack of inline
+/// `mod name { .. }` blocks enclosing `node`.
+fn collect_rust_decl_imports(
+    file_id: usize,
+    content: &str,
+    node: Node<'_>,
+    inline: &mut Vec<String>,
+    imports: &mut Vec<ImportFact>,
+) {
+    match node.kind() {
+        "use_declaration" => {
+            if let Some(target) = rust_use_target(content, node) {
+                for (expanded, alias) in expand_brace_targets_with_aliases(&target) {
+                    let expanded = rust_path_from_file_module(&expanded, inline);
+                    imports.push(new_import_with_alias(file_id, &expanded, "use", alias));
+                }
+            }
+            return;
+        }
+        "mod_item" => {
+            if let Some(target) = rust_mod_target(content, node) {
+                let target = if inline.is_empty() {
+                    target
+                } else {
+                    format!("self::{}::{target}", inline.join("::"))
+                };
+                imports.push(new_import(file_id, &target, "mod"));
+                return;
+            }
+            if let (Some(name), Some(body)) = (
+                node.child_by_field_name("name")
+                    .and_then(|name| node_text(content, name)),
+                node.child_by_field_name("body"),
+            ) {
+                inline.push(name);
+                collect_rust_decl_imports(file_id, content, body, inline, imports);
+                inline.pop();
+                return;
+            }
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_rust_decl_imports(file_id, content, child, inline, imports);
+    }
 }
 
 fn collect_rust_path_imports(
     file_id: usize,
     content: &str,
     node: Node<'_>,
+    inline: &mut Vec<String>,
     seen: &mut HashSet<String>,
     imports: &mut Vec<ImportFact>,
 ) {
     match node.kind() {
         // Already covered by `use` extraction.
         "use_declaration" => return,
+        "mod_item" => {
+            if let (Some(name), Some(body)) = (
+                node.child_by_field_name("name")
+                    .and_then(|name| node_text(content, name)),
+                node.child_by_field_name("body"),
+            ) {
+                inline.push(name);
+                collect_rust_path_imports(file_id, content, body, inline, seen, imports);
+                inline.pop();
+                return;
+            }
+        }
         "scoped_identifier" | "scoped_type_identifier" => {
             if let Some(text) = node_text(content, node) {
                 let target: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+                // Judge item-vs-module on the path as written: rewriting
+                // `self::helper` inside `mod tests` adds segments.
                 if rust_inline_path_is_module_dependency(&target) {
+                    let target = rust_path_from_file_module(&target, inline);
                     if seen.insert(target.clone()) {
                         imports.push(new_import(file_id, &target, "path"));
                     }
@@ -2161,8 +2238,44 @@ fn collect_rust_path_imports(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_rust_path_imports(file_id, content, child, seen, imports);
+        collect_rust_path_imports(file_id, content, child, inline, seen, imports);
     }
+}
+
+/// Re-express a `self::` / `super::` path written inside the inline
+/// modules `inline` (outermost first) relative to the file's module.
+/// `super::b` inside `mod tests` -> `self::b`; `super::super::b` ->
+/// `super::b`; `self::x` inside `mod m` -> `self::m::x`. Other paths and
+/// paths outside inline modules are returned unchanged.
+fn rust_path_from_file_module(target: &str, inline: &[String]) -> String {
+    if inline.is_empty() {
+        return target.to_string();
+    }
+    let segments: Vec<&str> = target.split("::").collect();
+    let mut parts: Vec<&str> = Vec::new();
+    match segments.first().copied() {
+        Some("self") => {
+            parts.push("self");
+            parts.extend(inline.iter().map(String::as_str));
+            parts.extend(&segments[1..]);
+        }
+        Some("super") => {
+            let ups = segments
+                .iter()
+                .take_while(|segment| **segment == "super")
+                .count();
+            let depth = inline.len();
+            if ups <= depth {
+                parts.push("self");
+                parts.extend(inline[..depth - ups].iter().map(String::as_str));
+            } else {
+                parts.extend(std::iter::repeat_n("super", ups - depth));
+            }
+            parts.extend(&segments[ups..]);
+        }
+        _ => return target.to_string(),
+    }
+    parts.join("::")
 }
 
 /// `crate::b::X` always; `super::b::X` / `self::sub::f` only when a
@@ -3361,13 +3474,23 @@ struct RustMethodScope {
     /// traits (`Clone`, `Iterator`, `Display`, ...) never make a method
     /// visible on their own: every file derives or names them.
     project_traits: HashSet<String>,
-    /// struct name -> field name (`left`, `0`) -> declared type shape.
-    struct_fields: HashMap<String, HashMap<String, RustTypeShape>>,
-    /// (file_id, line, method) -> receivers of calls to a method with
-    /// the same name as the enclosing method (`self.left.depth()` inside
-    /// `fn depth`). Only these calls can be self-recursive.
-    same_name_receivers: HashMap<(usize, usize, String), Vec<RustReceiver>>,
+    /// (file_id, struct name) -> field name (`left`, `0`) -> declared
+    /// type shape. `None` when the file declares two structs with that
+    /// name (in different inline modules), which cannot be told apart.
+    struct_fields: HashMap<(usize, String), Option<HashMap<String, RustTypeShape>>>,
+    /// struct name -> files declaring a struct with that name.
+    struct_files: HashMap<String, Vec<usize>>,
+    /// Call site -> receiver of a call to a method with the same name as
+    /// the enclosing method (`self.left.depth()` inside `fn depth`).
+    /// Only these calls can be self-recursive.
+    same_name_receivers: HashMap<RustCallSite, RustReceiver>,
 }
+
+/// A call site, keyed the way both the call extractor and the scope walk
+/// can name it: (file_id, line, call target, ordinal of that target on
+/// that line in tree order). `other.len(other) + self.label.len()` has
+/// two `len` sites on one line, ordinals 0 and 1.
+type RustCallSite = (usize, usize, String, usize);
 
 #[derive(Debug, Clone, Default)]
 struct RustMethodOwner {
@@ -3375,12 +3498,6 @@ struct RustMethodOwner {
     ty: Option<String>,
     /// `impl Tr for T` or a default method in `trait Tr` -> `Tr`.
     tr: Option<String>,
-}
-
-impl RustMethodOwner {
-    fn names(&self) -> impl Iterator<Item = &str> {
-        self.ty.iter().chain(self.tr.iter()).map(String::as_str)
-    }
 }
 
 /// Head type names recovered from a declared type, after looking
@@ -3434,22 +3551,30 @@ impl RustMethodScope {
     /// parameter `n: &Node`. `self.0.push(v)` in `struct Stack(Vec<u8>)`
     /// is delegation to `Vec::push` and is dropped, and so is any
     /// receiver whose type is not declared nearby.
-    fn is_self_recursive(&self, call: &CallFact, caller_function: usize) -> bool {
+    ///
+    /// Inside `impl Tr for T` only `T` / `Self` count as the own type:
+    /// a receiver declared `&dyn Tr` dispatches to whichever impl it
+    /// holds at run time, which a syntactic scan cannot know. Only a
+    /// default method of `trait Tr` treats `Tr` as its own type.
+    fn is_self_recursive(&self, call_site: &RustCallSite, caller_function: usize) -> bool {
         let Some(owner) = self.owners.get(&caller_function) else {
             return false;
         };
-        let Some(receivers) =
-            self.same_name_receivers
-                .get(&(call.file_id, call.line, call.target.clone()))
-        else {
+        let Some(receiver) = self.same_name_receivers.get(call_site) else {
             return false;
         };
-        let is_own = |name: &str| name == "Self" || owner.names().any(|own| own == name);
-        receivers.iter().any(|receiver| match receiver {
+        let is_own = |name: &str| {
+            name == "Self"
+                || match &owner.ty {
+                    Some(ty) => ty == name,
+                    None => owner.tr.as_deref() == Some(name),
+                }
+        };
+        match receiver {
             RustReceiver::SelfField { field, element } => owner
                 .ty
                 .as_ref()
-                .and_then(|ty| self.struct_fields.get(ty))
+                .and_then(|ty| self.fields_of(call_site.0, ty))
                 .and_then(|fields| fields.get(field))
                 .and_then(|shape| {
                     if *element {
@@ -3461,7 +3586,21 @@ impl RustMethodScope {
                 .is_some_and(is_own),
             RustReceiver::Declared(name) => is_own(name),
             RustReceiver::Unknown => false,
-        })
+        }
+    }
+
+    /// Fields of struct `name` as seen from `file_id`: the struct that
+    /// file declares, else the only struct of that name in the project.
+    /// Two `struct Node` in different modules, neither in `file_id`,
+    /// leave the fields unknown rather than picking one.
+    fn fields_of(&self, file_id: usize, name: &str) -> Option<&HashMap<String, RustTypeShape>> {
+        if let Some(fields) = self.struct_fields.get(&(file_id, name.to_string())) {
+            return fields.as_ref();
+        }
+        match self.struct_files.get(name)?.as_slice() {
+            [only] => self.struct_fields.get(&(*only, name.to_string()))?.as_ref(),
+            _ => None,
+        }
     }
 
     fn collect(&mut self, file_id: usize, content: &str, functions: &[FunctionFact]) {
@@ -3480,6 +3619,7 @@ impl RustMethodScope {
             file_id,
             content,
             owners_by_line: &mut owners_by_line,
+            call_ordinals: HashMap::new(),
             scope: self,
         };
         walk.visit(tree.root_node(), None, None);
@@ -3495,10 +3635,38 @@ struct RustScopeWalk<'a> {
     file_id: usize,
     content: &'a str,
     owners_by_line: &'a mut HashMap<usize, RustMethodOwner>,
+    /// (line, call target) -> calls seen so far, in the same pre-order
+    /// `collect_tree_sitter_calls` emits `CallFact`s in.
+    call_ordinals: HashMap<(usize, String), usize>,
     scope: &'a mut RustMethodScope,
 }
 
 impl RustScopeWalk<'_> {
+    /// Call site of `call`, numbering every call the call extractor
+    /// would emit, whether or not it ends up recorded here.
+    fn next_call_site(&mut self, call: Node<'_>) -> Option<RustCallSite> {
+        let target = call_target(self.content, call)?;
+        let line = call.start_position().row + 1;
+        let ordinal = self
+            .call_ordinals
+            .entry((line, target.clone()))
+            .or_insert(0);
+        let site = (self.file_id, line, target, *ordinal);
+        *ordinal += 1;
+        Some(site)
+    }
+
+    /// Keep call ordinals aligned through subtrees the walk skips.
+    fn count_calls(&mut self, node: Node<'_>) {
+        if node.kind() == "call_expression" {
+            self.next_call_site(node);
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.count_calls(child);
+        }
+    }
+
     /// `owner`: the impl/trait the walk is inside. `method`: the
     /// enclosing method node, when it has an owner.
     fn visit<'t>(
@@ -3512,7 +3680,10 @@ impl RustScopeWalk<'_> {
         let mut nested_method = method;
         match node.kind() {
             // `#[derive(Clone, Debug)]` names no type the file uses.
-            "attribute_item" | "inner_attribute_item" => return,
+            "attribute_item" | "inner_attribute_item" => {
+                self.count_calls(node);
+                return;
+            }
             "impl_item" => {
                 let generic_params = rust_impl_generic_param_names(content, node);
                 nested_owner = Some(Some(RustMethodOwner {
@@ -3547,8 +3718,10 @@ impl RustScopeWalk<'_> {
                 nested_owner = Some(None);
             }
             "call_expression" => {
-                if let Some(method) = method {
-                    self.collect_same_name_receiver(node, method);
+                if let Some(site) = self.next_call_site(node) {
+                    if let Some(method) = method {
+                        self.collect_same_name_receiver(node, method, site);
+                    }
                 }
             }
             "type_identifier" | "identifier" => {
@@ -3612,16 +3785,21 @@ impl RustScopeWalk<'_> {
             }
             _ => {}
         }
+        let files = self.scope.struct_files.entry(name.clone()).or_default();
+        if !files.contains(&self.file_id) {
+            files.push(self.file_id);
+        }
         self.scope
             .struct_fields
-            .entry(name)
-            .or_default()
-            .extend(fields);
+            .entry((self.file_id, name))
+            // A second `struct Node` in the same file: ambiguous.
+            .and_modify(|existing| *existing = None)
+            .or_insert(Some(fields));
     }
 
     /// Record the receiver of `recv.m(..)` when the enclosing method is
     /// also called `m`, the only shape that can be self-recursion.
-    fn collect_same_name_receiver(&mut self, call: Node<'_>, method: Node<'_>) {
+    fn collect_same_name_receiver(&mut self, call: Node<'_>, method: Node<'_>, site: RustCallSite) {
         let content = self.content;
         let Some(mut function) = call.child_by_field_name("function") else {
             return;
@@ -3655,11 +3833,7 @@ impl RustScopeWalk<'_> {
             return;
         }
         let hint = rust_receiver_hint(content, receiver, call, method);
-        self.scope
-            .same_name_receivers
-            .entry((self.file_id, call.start_position().row + 1, name))
-            .or_default()
-            .push(hint);
+        self.scope.same_name_receivers.insert(site, hint);
     }
 }
 
@@ -3680,13 +3854,14 @@ fn rust_receiver_hint(
             let Some(name) = node_text(content, receiver) else {
                 return RustReceiver::Unknown;
             };
-            if let Some(iterable) = rust_for_binding(content, &name, call, method) {
-                return rust_iterable_hint(content, iterable, method);
+            match rust_binding_of(content, &name, call, method) {
+                RustBinding::For(iterable) => rust_iterable_hint(content, iterable, method),
+                RustBinding::Param => rust_param_type(content, &name, method)
+                    .and_then(|ty| rust_type_shape(content, ty, "Self").direct)
+                    .map(RustReceiver::Declared)
+                    .unwrap_or(RustReceiver::Unknown),
+                RustBinding::Other => RustReceiver::Unknown,
             }
-            rust_param_type(content, &name, method)
-                .and_then(|ty| rust_type_shape(content, ty, "Self").direct)
-                .map(RustReceiver::Declared)
-                .unwrap_or(RustReceiver::Unknown)
         }
         _ => RustReceiver::Unknown,
     }
@@ -3736,6 +3911,12 @@ fn rust_iterable_hint(content: &str, iterable: Node<'_>, method: Node<'_>) -> Ru
             })
             .unwrap_or(RustReceiver::Unknown),
         "identifier" => node_text(content, expr)
+            .filter(|name| {
+                matches!(
+                    rust_binding_of(content, name, expr, method),
+                    RustBinding::Param
+                )
+            })
             .and_then(|name| rust_param_type(content, &name, method))
             .and_then(|ty| rust_type_shape(content, ty, "Self").element)
             .map(RustReceiver::Declared)
@@ -3753,36 +3934,132 @@ fn rust_self_field(content: &str, node: Node<'_>) -> Option<String> {
     node_text(content, node.child_by_field_name("field")?)
 }
 
-/// Iterable of the innermost `for <name> in <iterable>` between `call`
-/// and `method` that binds `name` directly (`x` or `&x`).
-fn rust_for_binding<'t>(
+/// Where the identifier `name`, used at `from`, is bound.
+enum RustBinding<'t> {
+    /// `for name in <iterable>` / `for &name in <iterable>`.
+    For(Node<'t>),
+    /// Not rebound inside the method: a parameter, if any.
+    Param,
+    /// Rebound by something whose type is not declared at the binding:
+    /// `let`, a closure parameter, `if let` / `while let`, a `match`
+    /// arm, a destructuring `for` pattern, or a nested `fn`.
+    Other,
+}
+
+/// Innermost binding of `name` visible at `from`, walking scopes out to
+/// `method`. Purely syntactic scoping, no type inference: a `let`
+/// earlier in an enclosing block, a closure parameter, an `if let` /
+/// `while let` / `match` pattern, or a `for` pattern shadow the
+/// parameter of the same name. A `let` in a block that already closed
+/// does not.
+fn rust_binding_of<'t>(
     content: &str,
     name: &str,
-    call: Node<'t>,
+    from: Node<'t>,
     method: Node<'t>,
-) -> Option<Node<'t>> {
-    let mut current = call.parent();
+) -> RustBinding<'t> {
+    let mut child = from;
+    let mut current = from.parent();
     while let Some(node) = current {
         if node.id() == method.id() {
-            return None;
+            return RustBinding::Param;
         }
-        if node.kind() == "for_expression" {
-            let binds = node.child_by_field_name("pattern").is_some_and(|pattern| {
-                let pattern = if pattern.kind() == "reference_pattern" {
-                    pattern.named_child(0).unwrap_or(pattern)
-                } else {
-                    pattern
-                };
-                pattern.kind() == "identifier"
-                    && node_text(content, pattern).as_deref() == Some(name)
-            });
-            if binds {
-                return node.child_by_field_name("value");
+        let in_field = |field: &str| {
+            node.child_by_field_name(field)
+                .is_some_and(|inner| inner.id() == child.id())
+        };
+        let field_binds = |field: &str| {
+            node.child_by_field_name(field)
+                .is_some_and(|pattern| rust_pattern_binds(content, pattern, name))
+        };
+        match node.kind() {
+            "function_item" => return RustBinding::Other,
+            "closure_expression" if !in_field("parameters") && field_binds("parameters") => {
+                return RustBinding::Other;
             }
+            "for_expression" if in_field("body") && field_binds("pattern") => {
+                let pattern = node.child_by_field_name("pattern");
+                let pattern = match pattern {
+                    Some(pattern) if pattern.kind() == "reference_pattern" => {
+                        pattern.named_child(0)
+                    }
+                    other => other,
+                };
+                let direct = pattern.is_some_and(|pattern| {
+                    pattern.kind() == "identifier"
+                        && node_text(content, pattern).as_deref() == Some(name)
+                });
+                return match node.child_by_field_name("value") {
+                    Some(value) if direct => RustBinding::For(value),
+                    _ => RustBinding::Other,
+                };
+            }
+            "if_expression" | "while_expression"
+                if (in_field("consequence") || in_field("body"))
+                    && node
+                        .child_by_field_name("condition")
+                        .is_some_and(|condition| {
+                            rust_let_condition_binds(content, condition, name)
+                        }) =>
+            {
+                return RustBinding::Other;
+            }
+            "match_arm" if !in_field("pattern") && field_binds("pattern") => {
+                return RustBinding::Other;
+            }
+            "block" => {
+                let mut cursor = node.walk();
+                let shadowed = node.named_children(&mut cursor).any(|statement| {
+                    statement.end_byte() <= child.start_byte()
+                        && statement.kind() == "let_declaration"
+                        && statement
+                            .child_by_field_name("pattern")
+                            .is_some_and(|pattern| rust_pattern_binds(content, pattern, name))
+                });
+                if shadowed {
+                    return RustBinding::Other;
+                }
+            }
+            _ => {}
         }
+        child = node;
         current = node.parent();
     }
-    None
+    RustBinding::Other
+}
+
+/// True when pattern `node` binds `name` anywhere inside it. Errs
+/// towards "binds" (a path segment spelled `name` also matches), which
+/// only ever makes a receiver unknown.
+fn rust_pattern_binds(content: &str, node: Node<'_>, name: &str) -> bool {
+    if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
+        && node_text(content, node).as_deref() == Some(name)
+    {
+        return true;
+    }
+    let mut cursor = node.walk();
+    let found = node
+        .children(&mut cursor)
+        .any(|child| rust_pattern_binds(content, child, name));
+    found
+}
+
+/// `let` patterns of an `if` / `while` condition (`let_condition`, or
+/// each `let` of a `let_chain`) that bind `name`.
+fn rust_let_condition_binds(content: &str, node: Node<'_>, name: &str) -> bool {
+    if node.kind() == "let_condition" {
+        return node
+            .child_by_field_name("pattern")
+            .is_some_and(|pattern| rust_pattern_binds(content, pattern, name));
+    }
+    if node.kind() != "let_chain" {
+        return false;
+    }
+    let mut cursor = node.walk();
+    let found = node
+        .named_children(&mut cursor)
+        .any(|child| rust_let_condition_binds(content, child, name));
+    found
 }
 
 /// Declared type of parameter `name` of `method`.
@@ -3880,7 +4157,17 @@ fn resolve_call_edges(
     }
 
     let mut edges = Vec::new();
+    // Same numbering as `RustScopeWalk::next_call_site`: every call, in
+    // extraction order, counted per (file, line, target).
+    let mut call_ordinals: HashMap<(usize, usize, &str), usize> = HashMap::new();
     for call in calls {
+        let ordinal = {
+            let next = call_ordinals
+                .entry((call.file_id, call.line, call.target.as_str()))
+                .or_insert(0);
+            *next += 1;
+            *next - 1
+        };
         let Some(caller_function) = call.caller_function else {
             continue;
         };
@@ -3895,12 +4182,13 @@ fn resolve_call_edges(
             // receiver is declared as the method's own type
             // (`self.left.depth()` with `left: Box<Node>`), not for
             // delegation such as `self.0.push(v)` inside `fn push`.
+            let call_site: RustCallSite = (call.file_id, call.line, call.target.clone(), ordinal);
             scoped = callees
                 .iter()
                 .copied()
                 .filter(|candidate| {
                     *candidate != caller_function
-                        || method_scope.is_self_recursive(call, caller_function)
+                        || method_scope.is_self_recursive(&call_site, caller_function)
                 })
                 .filter(|candidate| method_scope.is_visible(functions, call.file_id, *candidate))
                 .collect::<Vec<_>>();
@@ -4013,10 +4301,18 @@ fn resolve_import(
     workspace: &crate::workspace::WorkspaceMap,
 ) -> Option<usize> {
     let candidates = import_candidates(from_file, import, include_roots, config, workspace);
+    // A Rust `self::` / `super::` path names one module relative to the
+    // importer; the module-name fallback would strip the prefix and match
+    // any file of that name (`super::b` -> `src/b.rs`), so skip it.
+    let module_relative =
+        from_file.language == Language::Rust && rust_target_is_module_relative(&import.target);
     candidates
         .iter()
         .find_map(|candidate| by_path.get(candidate).copied())
         .or_else(|| {
+            if module_relative {
+                return None;
+            }
             module_candidate(&import.target).and_then(|module| by_module.get(&module).copied())
         })
 }
@@ -4029,7 +4325,9 @@ fn import_candidates(
     workspace: &crate::workspace::WorkspaceMap,
 ) -> Vec<String> {
     match from_file.language {
-        Language::Rust => rust_import_candidates(&from_file.path, &import.target, workspace),
+        Language::Rust => {
+            rust_import_candidates(&from_file.path, &import.target, &import.kind, workspace)
+        }
         Language::Python => python_import_candidates(&import.target),
         Language::TypeScript => typescript_import_candidates(&from_file.path, &import.target),
         Language::C | Language::Cpp => {
@@ -4129,13 +4427,31 @@ fn plugin_import_candidates(
 fn rust_import_candidates(
     from_path: &Path,
     target: &str,
+    kind: &str,
     workspace: &crate::workspace::WorkspaceMap,
 ) -> Vec<String> {
     if !rust_target_is_local(target, workspace) {
         return Vec::new();
     }
 
+    // `self::` / `super::` name modules relative to the importing file's
+    // module, never the crate root: `super::b` from `src/net/a.rs` is
+    // `src/net/b.rs` even when a `src/b.rs` exists.
+    if rust_target_is_module_relative(target) {
+        return rust_module_relative_candidates(from_path, target.trim());
+    }
+
     let mut candidates = Vec::new();
+
+    // `mod b;` declares a child of the declaring module: `src/net/b.rs`
+    // from `src/net/mod.rs`. The crate-root guesses below stay as a
+    // fallback for layouts raysense does not model (`#[path]`, ...).
+    if kind == "mod" && !target.contains("::") {
+        candidates.extend(rust_module_relative_candidates(
+            from_path,
+            &format!("self::{}", target.trim()),
+        ));
+    }
 
     // Cross-crate target: first segment is a workspace member name.
     // `use beta::thing` -> search inside `beta`'s `src/` rather than
@@ -4182,6 +4498,81 @@ fn rust_import_candidates(
         }
     }
 
+    candidates
+}
+
+/// `self::..` / `super::..` (or bare `self` / `super`): a path relative
+/// to the importing module rather than the crate root.
+fn rust_target_is_module_relative(target: &str) -> bool {
+    let target = target.trim();
+    target == "self"
+        || target == "super"
+        || target.starts_with("self::")
+        || target.starts_with("super::")
+}
+
+/// Candidate files for a `self::` / `super::` path written in the file
+/// at `from_path`, following Rust's module layout: the children of
+/// `dir/foo.rs` live in `dir/foo/`, the children of `dir/mod.rs`,
+/// `dir/lib.rs` and `dir/main.rs` live in `dir/`. Each `super` moves
+/// up one directory. The longest module prefix comes first
+/// (`self::sub::f` -> `sub/f.rs`, then `sub.rs`); a path that names
+/// no module below its anchor (`super::*`) names the anchor module's
+/// own file. `#[path]` attributes are not modelled.
+fn rust_module_relative_candidates(from_path: &Path, target: &str) -> Vec<String> {
+    let parent = from_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = from_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    // Directory holding the children of the importing file's module.
+    let mut anchor = if matches!(stem, "mod" | "lib" | "main") {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+
+    let segments: Vec<&str> = target.trim().trim_end_matches(';').split("::").collect();
+    let mut rest = segments.as_slice();
+    let is_super = rest.first() == Some(&"super");
+    match rest.first() {
+        Some(&"self") => rest = &rest[1..],
+        Some(&"super") => {
+            while rest.first() == Some(&"super") {
+                anchor = anchor.parent().map(Path::to_path_buf).unwrap_or_default();
+                rest = &rest[1..];
+            }
+        }
+        _ => return Vec::new(),
+    }
+    let modules: Vec<&str> = rest
+        .iter()
+        .map(|segment| segment.split('{').next().unwrap_or(segment).trim())
+        .take_while(|segment| {
+            !segment.is_empty() && *segment != "*" && *segment != "self" && *segment != "super"
+        })
+        .collect();
+
+    let mut candidates = Vec::new();
+    for n in (1..=modules.len()).rev() {
+        let prefix = modules[..n].join("/");
+        candidates.push(normalize_path(anchor.join(format!("{prefix}.rs"))));
+        candidates.push(normalize_path(anchor.join(format!("{prefix}/mod.rs"))));
+    }
+    // `super::Item` / `super::*`: the parent module's own file,
+    // `dir/foo.rs` or `dir/foo/mod.rs`, or the crate root when the
+    // anchor is `src/`. A `self::` path never points back at the
+    // importing file itself.
+    if !is_super {
+        return candidates;
+    }
+    if let (Some(dir), Some(name)) = (anchor.parent(), anchor.file_name()) {
+        let name = name.to_string_lossy();
+        candidates.push(normalize_path(dir.join(format!("{name}.rs"))));
+    }
+    candidates.push(normalize_path(anchor.join("mod.rs")));
+    candidates.push(normalize_path(anchor.join("lib.rs")));
+    candidates.push(normalize_path(anchor.join("main.rs")));
     candidates
 }
 
@@ -6803,6 +7194,209 @@ int run(void) {
             fixture_function(&report, "src/other.rs", "other"),
             sq_area
         ));
+    }
+
+    /// Path of the file an import from `from` with target `target`
+    /// resolved to, if any.
+    fn fixture_import(report: &ScanReport, from: &str, target: &str) -> Option<String> {
+        let path = |file_id: usize| {
+            report.files[file_id]
+                .path
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let import = report
+            .imports
+            .iter()
+            .find(|import| path(import.from_file).ends_with(from) && import.target == target)
+            .unwrap_or_else(|| panic!("{from}: import {target} extracted"));
+        import.resolved_file.map(path)
+    }
+
+    #[test]
+    fn rust_super_and_self_paths_resolve_relative_to_the_module() {
+        let report = scan_rust_fixture(
+            "rust-module-relative",
+            &[
+                ("src/lib.rs", "mod net;\nmod b;\n"),
+                // Decoy: a crate-root `b` that `super::b` must not hit.
+                ("src/b.rs", "pub fn run() {}\n"),
+                ("src/net/mod.rs", "mod a;\nmod b;\nmod deep;\n"),
+                (
+                    "src/net/a.rs",
+                    "mod sub;\n\
+                     pub fn go() { super::b::run(); self::sub::f(); }\n",
+                ),
+                ("src/net/a/sub.rs", "pub fn f() {}\n"),
+                ("src/net/b.rs", "pub fn run() {}\n"),
+                ("src/net/deep/mod.rs", "mod leaf;\n"),
+                (
+                    "src/net/deep/leaf.rs",
+                    "use super::super::b::run;\npub fn up() { run(); }\n",
+                ),
+            ],
+        );
+        let resolved = |from, target| fixture_import(&report, from, target);
+
+        // Positive: the sibling module next to the importer.
+        assert_eq!(
+            resolved("src/net/a.rs", "super::b::run")
+                .as_deref()
+                .map(|p| p.ends_with("src/net/b.rs")),
+            Some(true)
+        );
+        // Negative: never the crate-root module of the same name.
+        assert!(!resolved("src/net/a.rs", "super::b::run")
+            .is_some_and(|path| path.ends_with("src/b.rs") && !path.ends_with("net/b.rs")));
+        // `self::` from `a.rs` is a child of `a`, i.e. `a/sub.rs`.
+        assert!(resolved("src/net/a.rs", "self::sub::f")
+            .is_some_and(|p| p.ends_with("src/net/a/sub.rs")));
+        // `mod sub;` in `a.rs` declares `a/sub.rs`, not `src/sub.rs`.
+        assert!(resolved("src/net/a.rs", "sub").is_some_and(|p| p.ends_with("src/net/a/sub.rs")));
+        // Repeated `super`: `deep/leaf.rs` -> `deep` -> `net`, so `net/b.rs`.
+        assert!(resolved("src/net/deep/leaf.rs", "super::super::b::run")
+            .is_some_and(|p| p.ends_with("src/net/b.rs")));
+
+        // Negative: with no `net/b.rs`, `b` can only be an inline module
+        // or item of the parent `net/mod.rs`; it never falls back to the
+        // crate-root `src/b.rs` by name.
+        let missing = scan_rust_fixture(
+            "rust-module-relative-missing",
+            &[
+                ("src/lib.rs", "mod net;\nmod b;\n"),
+                ("src/b.rs", "pub fn run() {}\n"),
+                ("src/net/mod.rs", "mod a;\n"),
+                ("src/net/a.rs", "pub fn go() { super::b::run(); }\n"),
+            ],
+        );
+        assert_eq!(
+            fixture_import(&missing, "src/net/a.rs", "super::b::run").as_deref(),
+            Some("src/net/mod.rs")
+        );
+    }
+
+    #[test]
+    fn rust_paths_inside_inline_test_modules_resolve_from_the_file_module() {
+        let content = "pub fn run() {}\n\
+                       #[cfg(test)]\n\
+                       mod tests {\n\
+                       \x20   use super::b::X;\n\
+                       \x20   fn t() { super::super::c::go(); self::helpers::h(); }\n\
+                       }\n";
+        let imports = extract_imports(0, Language::Rust, content);
+        let targets: Vec<&str> = imports
+            .iter()
+            .map(|import| import.target.as_str())
+            .collect();
+        // `super` inside `mod tests` is the file's own module.
+        assert_eq!(
+            targets,
+            vec!["self::b::X", "super::c::go", "self::tests::helpers::h"]
+        );
+    }
+
+    #[test]
+    fn rust_struct_fields_are_scoped_to_the_declaring_module() {
+        let report = scan_rust_fixture(
+            "rust-node-fields",
+            &[
+                ("src/lib.rs", "mod tree;\nmod list;\n"),
+                (
+                    "src/tree.rs",
+                    "pub struct Node { next: Box<Node> }\n\
+                     impl Node {\n\
+                     \x20   fn depth(&self) -> usize { 1 + self.next.depth() }\n\
+                     }\n",
+                ),
+                // Same struct name, `next` is a `Vec<u8>`: `Vec`'s own method.
+                (
+                    "src/list.rs",
+                    "pub struct Node { next: Vec<u8> }\n\
+                     impl Node {\n\
+                     \x20   fn len(&self) -> usize { self.next.len() }\n\
+                     \x20   fn depth(&self) -> usize { self.next.depth() }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let recursive = |file: &str, name: &str| {
+            let id = fixture_function(&report, file, name);
+            fixture_has_edge(&report, id, id)
+        };
+        // Positive: `tree::Node::next` is `Box<Node>`.
+        assert!(recursive("src/tree.rs", "depth"));
+        // Negative: `list::Node::next` is `Vec<u8>`, whatever `tree` declares.
+        assert!(!recursive("src/list.rs", "depth"));
+        assert!(!recursive("src/list.rs", "len"));
+    }
+
+    #[test]
+    fn rust_receivers_are_keyed_by_call_site_not_line() {
+        let report = scan_rust_fixture(
+            "rust-call-site-receivers",
+            &[
+                ("src/lib.rs", "mod node;\n"),
+                (
+                    "src/node.rs",
+                    "pub struct Node { label: String }\n\
+                     impl Node {\n\
+                     \x20   fn len(&self, other: &Node) -> usize { other.len(other) + self.label.len() }\n\
+                     \x20   fn width(&self) -> usize { self.label.width() + self.label.width() }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let id = |name| fixture_function(&report, "src/node.rs", name);
+        let self_edges = |name| {
+            report
+                .call_edges
+                .iter()
+                .filter(|edge| edge.caller_function == id(name) && edge.callee_function == id(name))
+                .count()
+        };
+        // Positive: `other.len(other)` recurses. Negative: `self.label.len()`
+        // on the same line is `String::len`; keyed by line, its receiver
+        // was merged with the recursive one and added a second self-edge.
+        assert_eq!(self_edges("len"), 1);
+        // Two `String::len` calls on one line: neither is recursion.
+        assert_eq!(self_edges("width"), 0);
+        // Heuristic limit, not type inference: a call to a *different*
+        // method name (`self.label.len()` inside some other method) is
+        // still matched by name and visibility and may link to `Node::len`;
+        // only same-name self-recursion checks the receiver type.
+    }
+
+    #[test]
+    fn rust_local_bindings_shadow_parameters() {
+        let report = scan_rust_fixture(
+            "rust-shadowed-receivers",
+            &[
+                ("src/lib.rs", "mod node;\n"),
+                (
+                    "src/node.rs",
+                    "pub struct Node { label: String }\n\
+                     impl Node {\n\
+                     \x20   fn a(&self, n: &Node) { n.a(n) }\n\
+                     \x20   fn b(&self, n: &Node) { let n = &self.label; n.b() }\n\
+                     \x20   fn c(&self, n: &Node) { let f = |n: &String| n.c(); f(&self.label) }\n\
+                     \x20   fn d(&self, n: &Node) { if let Some(n) = self.label.chars().next() { n.d() } }\n\
+                     \x20   fn e(&self, n: &Node) { { let n = 1u8; } n.e(n) }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let recursive = |name: &str| {
+            let id = fixture_function(&report, "src/node.rs", name);
+            fixture_has_edge(&report, id, id)
+        };
+        // Positive: the parameter itself, and a `let` in a block that
+        // closed before the call does not shadow it.
+        assert!(recursive("a"), "n: &Node");
+        assert!(recursive("e"), "inner-block let is out of scope");
+        // Negative: rebound by `let`, a closure parameter, `if let`.
+        assert!(!recursive("b"), "let n = &self.label");
+        assert!(!recursive("c"), "closure |n: &String|");
+        assert!(!recursive("d"), "if let Some(n)");
     }
 
     /// Run a full scan against a single in-memory `.rfl` file so the test
