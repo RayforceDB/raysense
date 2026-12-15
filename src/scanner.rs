@@ -275,9 +275,20 @@ pub fn scan_path_with_config(
         &workspace,
         &method_scope,
     );
+    let mod_parents = rust_mod_parents(&files, &imports);
     method_scope.use_binding_files = binding_keys
         .into_iter()
-        .zip(binding_imports.iter().map(|import| import.resolved_file))
+        .zip(binding_imports.iter().map(|import| {
+            import.resolved_file.or_else(|| {
+                rust_crate_root_item_file(
+                    &files,
+                    &mod_parents,
+                    import.from_file,
+                    &import.target,
+                    &workspace,
+                )
+            })
+        }))
         .collect();
     let call_edges = resolve_call_edges(&files, &functions, &calls, &method_scope);
 
@@ -3686,7 +3697,9 @@ impl RustMethodScope {
     /// 2. if the file imports `name` with a top-level `use`
     ///    (`use crate::types::Handle;`, `.. as H;`), only the alias the
     ///    imported file declares under the original name, following
-    ///    re-exports (`pub use`) through that file's own `use`s. An
+    ///    re-exports (`pub use`) through that file's own `use`s. A
+    ///    single-segment `use crate::Handle;` names the crate root
+    ///    (`rust_crate_root_item_file`). An
     ///    import of something outside the scan (`use ext::Handle;`) or
     ///    of a file without that alias is not an alias at all, whatever
     ///    other files declare;
@@ -4922,6 +4935,113 @@ fn rust_import_candidates(
     }
 
     candidates
+}
+
+/// File declaring the item a single-segment `crate::X` path names
+/// (`use crate::Handle;`, `use crate::Handle as H;`): the crate root
+/// of the importing file. Module-path resolution only ever finds a file
+/// named after the last module segment, so an item declared directly in
+/// `lib.rs` / `main.rs` is otherwise unresolved.
+///
+/// The crate root is the importer itself when it is `lib.rs` /
+/// `main.rs` of its `src/` directory. Otherwise the importer must lie
+/// under that `src/` directory, and:
+/// - with only one of `lib.rs` / `main.rs` in the scan, that file;
+/// - with both (a library plus a binary sharing `src/`), the one whose
+///   `mod` declarations reach the importer (`mod_parents`). A module
+///   reached from both roots (compiled into each crate) or from
+///   neither has no single crate root, and is left unresolved.
+///
+/// Longer paths (`crate::a::X`), external crates and files outside the
+/// `src/` directory (`tests/`, `examples/`, `benches/`: crates of their
+/// own) are left unresolved.
+fn rust_crate_root_item_file(
+    files: &[FileFact],
+    mod_parents: &HashMap<usize, Vec<usize>>,
+    from_file: usize,
+    target: &str,
+    workspace: &crate::workspace::WorkspaceMap,
+) -> Option<usize> {
+    let item = target.trim().strip_prefix("crate::")?;
+    if item.is_empty() || item.contains("::") {
+        return None;
+    }
+    let from = files.iter().find(|file| file.file_id == from_file)?;
+    if from.language != Language::Rust {
+        return None;
+    }
+    let src = normalize_path(rust_crate_src_dir(&from.path, workspace)?);
+    let src = src.trim_end_matches('/');
+    let from_path = normalize_path(&from.path);
+    // A workspace member's `src/` is returned for any file of the
+    // member, including `tests/it.rs`; only files under `src/` belong
+    // to the library or binary crate.
+    if !from_path.starts_with(&format!("{src}/")) {
+        return None;
+    }
+    let root_file = |path: String| {
+        files
+            .iter()
+            .find(|file| file.language == Language::Rust && normalize_path(&file.path) == path)
+            .map(|file| file.file_id)
+    };
+    let lib = root_file(format!("{src}/lib.rs"));
+    let main = root_file(format!("{src}/main.rs"));
+    if lib == Some(from_file) || main == Some(from_file) {
+        return Some(from_file);
+    }
+    match (lib, main) {
+        (Some(root), None) | (None, Some(root)) => Some(root),
+        (Some(lib), Some(main)) => {
+            let ancestors = rust_mod_ancestors(mod_parents, from_file);
+            match (ancestors.contains(&lib), ancestors.contains(&main)) {
+                (true, false) => Some(lib),
+                (false, true) => Some(main),
+                _ => None,
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+/// Rust file -> the Rust files whose `mod x;` declaration resolved to
+/// it (its parent modules).
+fn rust_mod_parents(files: &[FileFact], imports: &[ImportFact]) -> HashMap<usize, Vec<usize>> {
+    let is_rust = |file_id: usize| {
+        files
+            .get(file_id)
+            .filter(|file| file.file_id == file_id)
+            .or_else(|| files.iter().find(|file| file.file_id == file_id))
+            .is_some_and(|file| file.language == Language::Rust)
+    };
+    let mut parents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for import in imports {
+        let Some(child) = import.resolved_file else {
+            continue;
+        };
+        if import.kind != "mod" || child == import.from_file || !is_rust(import.from_file) {
+            continue;
+        }
+        let entry = parents.entry(child).or_default();
+        if !entry.contains(&import.from_file) {
+            entry.push(import.from_file);
+        }
+    }
+    parents
+}
+
+/// Every file whose chain of `mod` declarations reaches `file`.
+fn rust_mod_ancestors(mod_parents: &HashMap<usize, Vec<usize>>, file: usize) -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![file];
+    while let Some(current) = stack.pop() {
+        for &parent in mod_parents.get(&current).into_iter().flatten() {
+            if seen.insert(parent) {
+                stack.push(parent);
+            }
+        }
+    }
+    seen
 }
 
 /// `self::..` / `super::..` (or bare `self` / `super`): a path relative
@@ -7871,7 +7991,6 @@ int run(void) {
         assert!(!recursive("d"), "if let Some(n)");
     }
 
-    /// `(call_id, callee)` of every call edge leaving `caller`, sorted.
     /// Sorted call ids of `caller`'s edges back to itself.
     fn fixture_self_edges(report: &ScanReport, caller: usize) -> Vec<usize> {
         fixture_outgoing(report, caller)
@@ -7881,6 +8000,7 @@ int run(void) {
             .collect()
     }
 
+    /// `(call_id, callee)` of every call edge leaving `caller`, sorted.
     fn fixture_outgoing(report: &ScanReport, caller: usize) -> Vec<(usize, usize)> {
         let mut edges: Vec<(usize, usize)> = report
             .call_edges
@@ -8209,130 +8329,454 @@ int run(void) {
 
     #[test]
     fn rust_imported_alias_is_only_followed_to_the_file_the_import_names() {
-        // `types::Handle` is the only `Handle` alias in the project and it
-        // is `Box<Node>`: following it makes `self.h.len()` recursion.
-        let types = (
-            "src/types.rs",
-            "use crate::node::Node;\npub type Handle = Box<Node>;\n",
-        );
-        let node = |imports: &str| {
+        // Every positive fixture is a well-formed crate: `lib.rs` declares
+        // exactly the modules present, and the alias the import names is
+        // `Box<Node>`, so following it makes `self.h.len()` recursion.
+        // The only call edge then is that self-edge.
+        const NODE_ALIAS: &str = "use crate::node::Node;\npub type Handle = Box<Node>;\n";
+        let types = ("src/types.rs", NODE_ALIAS);
+        let node = |imports: &str, field: &str| {
             format!(
-                "{imports}\npub struct Node {{ h: Handle }}\n\
+                "{imports}\npub struct Node {{ h: {field} }}\n\
                  impl Node {{\n\
                  \x20   pub fn len(&self) -> usize {{ self.h.len() }}\n\
                  }}\n"
             )
         };
-        let scan = |name: &str, imports: &str, extra: &[(&str, &str)]| {
-            let node = node(imports);
-            let mut files = vec![
-                (
-                    "src/lib.rs",
-                    "mod node;\nmod types;\nmod prelude;\nmod a;\n",
-                ),
-                types,
-                ("src/node.rs", node.as_str()),
-            ];
-            files.extend_from_slice(extra);
-            let report = scan_rust_fixture(name, &files);
+        // Scan `node.rs` (with `imports` and a field of type `field`)
+        // plus `files`; return the outgoing edges of `Node::len`, its one
+        // call id and its function id.
+        let scan = |name: &str, imports: &str, field: &str, files: &[(&str, &str)]| {
+            let node = node(imports, field);
+            let mut all = vec![("src/node.rs", node.as_str())];
+            all.extend_from_slice(files);
+            let report = scan_rust_fixture(name, &all);
             let len = fixture_function(&report, "src/node.rs", "len");
             let line = imports.lines().count() + 3;
             let calls = fixture_call_ids(&report, "src/node.rs", line, "len");
             assert_eq!(calls.len(), 1, "{name}");
             (fixture_outgoing(&report, len), calls[0], len)
         };
+        let lib_types = ("src/lib.rs", "mod node;\nmod types;\n");
+        let lib_types_a = ("src/lib.rs", "mod node;\nmod types;\nmod a;\n");
+        let other_alias = ("src/a.rs", "pub type Handle = Vec<u8>;\n");
+        let recursion = |(edges, call, len): (Vec<(usize, usize)>, usize, usize), name: &str| {
+            assert_eq!(edges, vec![(call, len)], "{name}");
+        };
+        let no_edges = |(edges, _, _): (Vec<(usize, usize)>, usize, usize), name: &str| {
+            assert_eq!(edges, Vec::new(), "{name}");
+        };
 
         // Positive: the import names the file declaring the alias.
-        let (edges, call, len) = scan(
-            "rust-imported-alias-direct",
-            "use crate::types::Handle;",
-            &[],
+        let name = "rust-imported-alias-direct";
+        recursion(
+            scan(
+                name,
+                "use crate::types::Handle;",
+                "Handle",
+                &[lib_types, types],
+            ),
+            name,
         );
-        assert_eq!(edges, vec![(call, len)]);
 
-        // Positive: a renamed import follows the original name.
-        let (edges, call, len) = scan(
-            "rust-imported-alias-renamed",
-            "use crate::types::Handle as Handle2;\ntype Handle = Handle2;",
-            &[],
+        // Positive: renamed imports follow the original name, both when
+        // the field uses the new name and through a local alias of it.
+        let name = "rust-imported-alias-renamed-field";
+        recursion(
+            scan(
+                name,
+                "use crate::types::Handle as H;",
+                "H",
+                &[lib_types, types],
+            ),
+            name,
         );
-        assert_eq!(edges, vec![(call, len)]);
-        let (edges, call, len) = scan(
-            "rust-imported-alias-renamed-field",
-            "use crate::types::Handle as H;\ntype Handle = H;",
-            &[],
+        let name = "rust-imported-alias-renamed-local-alias";
+        recursion(
+            scan(
+                name,
+                "use crate::types::Handle as Handle2;\ntype Handle = Handle2;",
+                "Handle",
+                &[lib_types, types],
+            ),
+            name,
         );
-        assert_eq!(edges, vec![(call, len)]);
 
         // Positive: a `pub use` re-export is followed to the declaring file.
-        let (edges, call, len) = scan(
-            "rust-imported-alias-reexport",
-            "use crate::prelude::Handle;",
-            &[("src/prelude.rs", "pub use crate::types::Handle;\n")],
+        let name = "rust-imported-alias-reexport";
+        recursion(
+            scan(
+                name,
+                "use crate::prelude::Handle;",
+                "Handle",
+                &[
+                    ("src/lib.rs", "mod node;\nmod types;\nmod prelude;\n"),
+                    types,
+                    ("src/prelude.rs", "pub use crate::types::Handle;\n"),
+                ],
+            ),
+            name,
         );
-        assert_eq!(edges, vec![(call, len)]);
 
         // Positive: with two `Handle` aliases in the project (ambiguous
         // by name), the import picks the right one.
-        let (edges, call, len) = scan(
-            "rust-imported-alias-picks-one",
-            "use crate::types::Handle;",
-            &[("src/a.rs", "pub type Handle = Vec<u8>;\n")],
+        let name = "rust-imported-alias-picks-one";
+        recursion(
+            scan(
+                name,
+                "use crate::types::Handle;",
+                "Handle",
+                &[lib_types_a, types, other_alias],
+            ),
+            name,
         );
-        assert_eq!(edges, vec![(call, len)]);
+
+        // Positive: `use crate::Handle;` names an alias declared in the
+        // crate root itself (no `crate::handle` module file exists).
+        let lib_root = format!("mod node;\n{NODE_ALIAS}");
+        let lib_root_a = format!("mod node;\nmod a;\n{NODE_ALIAS}");
+        for (name, imports, field) in [
+            ("rust-crate-root-alias", "use crate::Handle;", "Handle"),
+            (
+                "rust-crate-root-alias-renamed",
+                "use crate::Handle as H;",
+                "H",
+            ),
+            (
+                "rust-crate-root-alias-brace",
+                "use crate::{Handle as H};",
+                "H",
+            ),
+        ] {
+            recursion(
+                scan(name, imports, field, &[("src/lib.rs", &lib_root)]),
+                name,
+            );
+        }
+        // ... also when another module declares a different `Handle`.
+        let name = "rust-crate-root-alias-picks-root";
+        recursion(
+            scan(
+                name,
+                "use crate::Handle as H;",
+                "H",
+                &[("src/lib.rs", &lib_root_a), other_alias],
+            ),
+            name,
+        );
+        // ... in a binary-only crate, whose root is `main.rs`.
+        let main_root = format!("mod node;\n{NODE_ALIAS}fn main() {{}}\n");
+        let name = "rust-crate-root-alias-main";
+        recursion(
+            scan(
+                name,
+                "use crate::Handle;",
+                "Handle",
+                &[("src/main.rs", &main_root)],
+            ),
+            name,
+        );
+        // ... and through a crate-root re-export of the declaring module.
+        let name = "rust-crate-root-alias-reexport";
+        recursion(
+            scan(
+                name,
+                "use crate::Handle as H;",
+                "H",
+                &[
+                    (
+                        "src/lib.rs",
+                        "mod node;\nmod types;\npub use crate::types::Handle;\n",
+                    ),
+                    types,
+                ],
+            ),
+            name,
+        );
 
         // Negative: the import names an external crate. The project's
         // unrelated `types::Handle` alias must not be used, so this is
         // not recursion (and `ext::Handle::len` is not in the scan).
-        let (edges, _, _) = scan("rust-imported-alias-external", "use ext::Handle;", &[]);
-        assert_eq!(edges, Vec::new());
+        for (name, imports, field) in [
+            ("rust-imported-alias-external", "use ext::Handle;", "Handle"),
+            (
+                "rust-imported-alias-external-brace",
+                "use ext::{Handle, Other};",
+                "Handle",
+            ),
+            (
+                "rust-imported-alias-external-renamed",
+                "use ext::Thing as Handle;",
+                "Handle",
+            ),
+            (
+                "rust-imported-alias-external-renamed-short",
+                "use ext::Handle as H;",
+                "H",
+            ),
+        ] {
+            no_edges(scan(name, imports, field, &[lib_types, types]), name);
+        }
 
-        // Negative: brace-imported external name.
-        let (edges, _, _) = scan(
-            "rust-imported-alias-external-brace",
-            "use ext::{Handle, Other};",
-            &[],
+        // Negative: the crate root re-exports an external `Handle`; the
+        // project's `types::Handle` alias is still not used.
+        let name = "rust-crate-root-alias-external-reexport";
+        no_edges(
+            scan(
+                name,
+                "use crate::Handle as H;",
+                "H",
+                &[
+                    (
+                        "src/lib.rs",
+                        "mod node;\nmod types;\npub use ext::Handle;\n",
+                    ),
+                    types,
+                ],
+            ),
+            name,
         );
-        assert_eq!(edges, Vec::new());
-
-        // Negative: renamed external import shadowing the alias's name.
-        let (edges, _, _) = scan(
-            "rust-imported-alias-external-renamed",
-            "use ext::Thing as Handle;",
-            &[],
-        );
-        assert_eq!(edges, Vec::new());
 
         // Negative: the import names a project file that declares a
         // different `Handle` alias; the other file's alias is not used.
-        let (edges, _, _) = scan(
-            "rust-imported-alias-other-file",
-            "use crate::a::Handle;",
-            &[("src/a.rs", "pub type Handle = Vec<u8>;\n")],
+        let name = "rust-imported-alias-other-file";
+        no_edges(
+            scan(
+                name,
+                "use crate::a::Handle;",
+                "Handle",
+                &[lib_types_a, types, other_alias],
+            ),
+            name,
         );
-        assert_eq!(edges, Vec::new());
+        let name = "rust-crate-root-alias-other-file";
+        no_edges(
+            scan(
+                name,
+                "use crate::Handle;",
+                "Handle",
+                &[
+                    (
+                        "src/lib.rs",
+                        "mod node;\nmod a;\npub use crate::a::Handle;\n",
+                    ),
+                    other_alias,
+                ],
+            ),
+            name,
+        );
 
-        // Negative: the import names a project module that does not
-        // declare `Handle` (nor re-exports it).
-        let (edges, _, _) = scan(
-            "rust-imported-alias-missing-in-file",
-            "use crate::prelude::Handle;",
-            &[("src/prelude.rs", "pub fn unrelated() {}\n")],
+        // Negative: the import names a module or crate root that does not
+        // declare `Handle` (nor re-exports it), while `types` does.
+        let name = "rust-imported-alias-missing-in-file";
+        no_edges(
+            scan(
+                name,
+                "use crate::prelude::Handle;",
+                "Handle",
+                &[
+                    ("src/lib.rs", "mod node;\nmod types;\nmod prelude;\n"),
+                    types,
+                    ("src/prelude.rs", "pub fn unrelated() {}\n"),
+                ],
+            ),
+            name,
         );
-        assert_eq!(edges, Vec::new());
+        let name = "rust-crate-root-alias-missing-in-root";
+        no_edges(
+            scan(name, "use crate::Handle;", "Handle", &[lib_types, types]),
+            name,
+        );
 
         // Negative: a module the scan does not contain.
-        let (edges, _, _) = scan(
-            "rust-imported-alias-missing-module",
-            "use crate::missing::Handle;",
-            &[],
+        let name = "rust-imported-alias-missing-module";
+        no_edges(
+            scan(
+                name,
+                "use crate::missing::Handle;",
+                "Handle",
+                &[lib_types, types],
+            ),
+            name,
         );
-        assert_eq!(edges, Vec::new());
 
         // Compatibility: without an explicit import (glob), the only
         // project alias of that name is still followed, as before.
-        let (edges, call, len) = scan("rust-imported-alias-glob", "use crate::types::*;", &[]);
-        assert_eq!(edges, vec![(call, len)]);
+        let name = "rust-imported-alias-glob";
+        recursion(
+            scan(name, "use crate::types::*;", "Handle", &[lib_types, types]),
+            name,
+        );
+    }
+
+    #[test]
+    fn rust_crate_root_item_uses_the_root_that_owns_the_importer() {
+        // `node` (at `node_path`) imports `crate::Handle`. The crate has
+        // `lib.rs` and/or `main.rs`; `Handle` is `Box<Node>` in one root
+        // and `Vec<u8>` in the other, so following the right root makes
+        // `self.h.len()` recursion and following the wrong one does not.
+        const NODE: &str = "use crate::Handle;\n\
+                            struct Node { h: Handle }\n\
+                            impl Node {\n\
+                            \x20   fn len(&self) -> usize { self.h.len() }\n\
+                            }\n";
+        let scan = |name: &str, node_path: &str, files: &[(&str, &str)]| {
+            let mut all = vec![(node_path, NODE)];
+            all.extend_from_slice(files);
+            let report = scan_rust_fixture(name, &all);
+            let len = fixture_function(&report, node_path, "len");
+            let calls = fixture_call_ids(&report, node_path, 4, "len");
+            assert_eq!(calls.len(), 1, "{name}");
+            (fixture_outgoing(&report, len), calls[0], len)
+        };
+        let recursion = |name: &str, node_path: &str, files: &[(&str, &str)]| {
+            let (edges, call, len) = scan(name, node_path, files);
+            assert_eq!(edges, vec![(call, len)], "{name}");
+        };
+        let no_edges = |name: &str, node_path: &str, files: &[(&str, &str)]| {
+            let (edges, _, _) = scan(name, node_path, files);
+            assert_eq!(edges, Vec::new(), "{name}");
+        };
+
+        // Negative (the reported case): `node` belongs to the binary
+        // (`main.rs` declares `mod node;`), whose `Handle` is `Vec<u8>`.
+        // The library's `Box<Node>` alias must not be used.
+        no_edges(
+            "rust-crate-root-owner-bin",
+            "src/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+                (
+                    "src/main.rs",
+                    "mod node;\npub type Handle = Vec<u8>;\nfn main() {}\n",
+                ),
+            ],
+        );
+        // ... also through a nested module of the binary.
+        no_edges(
+            "rust-crate-root-owner-bin-nested",
+            "src/a/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+                (
+                    "src/main.rs",
+                    "mod a;\npub type Handle = Vec<u8>;\nfn main() {}\n",
+                ),
+                ("src/a.rs", "mod node;\n"),
+            ],
+        );
+
+        // Positive: in the same mixed layout, the root that declares the
+        // module is followed, whichever of the two it is.
+        recursion(
+            "rust-crate-root-owner-bin-positive",
+            "src/node.rs",
+            &[
+                ("src/lib.rs", "pub type Handle = Vec<u8>;\n"),
+                (
+                    "src/main.rs",
+                    "mod node;\nuse crate::node::Node;\n\
+                     pub type Handle = Box<Node>;\nfn main() {}\n",
+                ),
+            ],
+        );
+        recursion(
+            "rust-crate-root-owner-lib-positive",
+            "src/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "mod node;\nuse crate::node::Node;\npub type Handle = Box<Node>;\n",
+                ),
+                ("src/main.rs", "pub type Handle = Vec<u8>;\nfn main() {}\n"),
+            ],
+        );
+        recursion(
+            "rust-crate-root-owner-bin-nested-positive",
+            "src/a/node.rs",
+            &[
+                ("src/lib.rs", "pub type Handle = Vec<u8>;\n"),
+                (
+                    "src/main.rs",
+                    "mod a;\nuse crate::a::node::Node;\n\
+                     pub type Handle = Box<Node>;\nfn main() {}\n",
+                ),
+                ("src/a/mod.rs", "pub mod node;\n"),
+            ],
+        );
+
+        // Negative: both roots declare `mod node;` (the file is compiled
+        // into each crate, with a different `crate::Handle`): ambiguous.
+        for (name, lib, main) in [
+            (
+                "rust-crate-root-owner-both-lib-box",
+                "mod node;\nuse crate::node::Node;\npub type Handle = Box<Node>;\n",
+                "mod node;\npub type Handle = Vec<u8>;\nfn main() {}\n",
+            ),
+            (
+                "rust-crate-root-owner-both-main-box",
+                "mod node;\npub type Handle = Vec<u8>;\n",
+                "mod node;\nuse crate::node::Node;\n\
+                 pub type Handle = Box<Node>;\nfn main() {}\n",
+            ),
+        ] {
+            no_edges(
+                name,
+                "src/node.rs",
+                &[("src/lib.rs", lib), ("src/main.rs", main)],
+            );
+        }
+        // Negative: neither root declares the module: no owner is known.
+        no_edges(
+            "rust-crate-root-owner-neither",
+            "src/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+                ("src/main.rs", "pub type Handle = Vec<u8>;\nfn main() {}\n"),
+            ],
+        );
+
+        // Negative: a file outside `src/` (an integration test, its own
+        // crate) is not part of the library even inside a Cargo package
+        // whose `src/` is known from the manifest.
+        no_edges(
+            "rust-crate-root-owner-outside-src",
+            "tests/node.rs",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+            ],
+        );
+        // Positive: the same package's own module still resolves.
+        recursion(
+            "rust-crate-root-owner-package-positive",
+            "src/node.rs",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "mod node;\nuse crate::node::Node;\npub type Handle = Box<Node>;\n",
+                ),
+            ],
+        );
     }
 
     #[test]
@@ -8481,6 +8925,70 @@ int run(void) {
     }
 
     #[test]
+    fn rust_shadowed_receivers_exact_outgoing_edges() {
+        // Same lines as `rust_shadowed_receivers_list_every_outgoing_edge`,
+        // in fixtures where no unrelated same-named method is visible, so
+        // the complete outgoing set is known and contains only real
+        // targets: the parameter call recurses, the shadowed `String`
+        // receivers (`str::len`, outside the scan) link nowhere.
+        let node_len = "    fn len(&self, n: &Node, s: Option<String>) -> usize { match s { Some(n) if n.len() > 0 => n.len(), _ => n.len(n, None) } }\n";
+        let tree_len = "    fn len(&self, n: &Tree, s: Option<String>) -> usize { if let Some(n) = s.as_ref() && n.len() > 0 { n.len() } else { n.len(n, None) } }\n";
+        let node_rs = format!("pub struct Node;\nimpl Node {{\n{node_len}}}\n");
+        let tree_rs = format!("pub struct Tree;\nimpl Tree {{\n{tree_len}}}\n");
+        let split = scan_rust_fixture(
+            "rust-shadowed-exact-split",
+            &[
+                ("src/lib.rs", "mod node;\nmod tree;\n"),
+                ("src/node.rs", &node_rs),
+                ("src/tree.rs", &tree_rs),
+            ],
+        );
+        for file in ["src/node.rs", "src/tree.rs"] {
+            let caller = fixture_function(&split, file, "len");
+            let calls = fixture_call_ids(&split, file, 3, "len");
+            assert_eq!(calls.len(), 3, "{file}");
+            assert_eq!(
+                fixture_outgoing(&split, caller),
+                vec![(calls[2], caller)],
+                "{file}"
+            );
+        }
+
+        // Two same-named methods in one file: the declared parameter call
+        // still recurses (not dropped as ambiguous) and is the only edge;
+        // the other method gets no incoming or outgoing edge.
+        let joined = scan_rust_fixture(
+            "rust-shadowed-exact-joined",
+            &[
+                ("src/lib.rs", "mod node;\n"),
+                (
+                    "src/node.rs",
+                    "pub struct Node;\n\
+                     impl Node {\n\
+                     \x20   fn len(&self, n: &Node) -> usize { n.len(n) }\n\
+                     }\n\
+                     pub struct Tree;\n\
+                     impl Tree {\n\
+                     \x20   fn len(&self) -> usize { 0 }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let lens: Vec<usize> = joined
+            .functions
+            .iter()
+            .filter(|function| function.name == "len")
+            .map(|function| function.function_id)
+            .collect();
+        assert_eq!(lens.len(), 2);
+        let (node, tree) = (lens[0], lens[1]);
+        let calls = fixture_call_ids(&joined, "src/node.rs", 3, "len");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(fixture_outgoing(&joined, node), vec![(calls[0], node)]);
+        assert_eq!(fixture_outgoing(&joined, tree), Vec::new());
+    }
+
+    #[test]
     fn rust_shadowed_receivers_list_every_outgoing_edge() {
         let other = (
             "src/other.rs",
@@ -8568,6 +9076,8 @@ int run(void) {
         // Self-recursion is exactly the parameter call; the shadowed
         // receivers may only fall to the other type's `len` (by name, a
         // false positive that is allowed but not required).
+        // The exact outgoing sets, in fixtures without such a target,
+        // are pinned by `rust_shadowed_receivers_exact_outgoing_edges`.
         assert_eq!(fixture_self_edges(&joined, node), vec![node_calls[2]]);
         assert_eq!(fixture_self_edges(&joined, tree), vec![tree_calls[2]]);
         for (caller, other, calls) in [(node, tree, &node_calls), (tree, node, &tree_calls)] {
