@@ -275,11 +275,18 @@ pub fn scan_path_with_config(
         &workspace,
         &method_scope,
     );
+    let mod_parents = rust_mod_parents(&files, &imports);
     method_scope.use_binding_files = binding_keys
         .into_iter()
         .zip(binding_imports.iter().map(|import| {
             import.resolved_file.or_else(|| {
-                rust_crate_root_item_file(&files, import.from_file, &import.target, &workspace)
+                rust_crate_root_item_file(
+                    &files,
+                    &mod_parents,
+                    import.from_file,
+                    &import.target,
+                    &workspace,
+                )
             })
         }))
         .collect();
@@ -4937,12 +4944,20 @@ fn rust_import_candidates(
 /// `lib.rs` / `main.rs` is otherwise unresolved.
 ///
 /// The crate root is the importer itself when it is `lib.rs` /
-/// `main.rs` of its `src/` directory, else that directory's `lib.rs`,
-/// else its `main.rs` (a binary-only crate). Longer paths
-/// (`crate::a::X`), external crates and files outside a `src/`
-/// directory are left unresolved.
+/// `main.rs` of its `src/` directory. Otherwise the importer must lie
+/// under that `src/` directory, and:
+/// - with only one of `lib.rs` / `main.rs` in the scan, that file;
+/// - with both (a library plus a binary sharing `src/`), the one whose
+///   `mod` declarations reach the importer (`mod_parents`). A module
+///   reached from both roots (compiled into each crate) or from
+///   neither has no single crate root, and is left unresolved.
+///
+/// Longer paths (`crate::a::X`), external crates and files outside the
+/// `src/` directory (`tests/`, `examples/`, `benches/`: crates of their
+/// own) are left unresolved.
 fn rust_crate_root_item_file(
     files: &[FileFact],
+    mod_parents: &HashMap<usize, Vec<usize>>,
     from_file: usize,
     target: &str,
     workspace: &crate::workspace::WorkspaceMap,
@@ -4958,19 +4973,75 @@ fn rust_crate_root_item_file(
     let src = normalize_path(rust_crate_src_dir(&from.path, workspace)?);
     let src = src.trim_end_matches('/');
     let from_path = normalize_path(&from.path);
-    let lib = format!("{src}/lib.rs");
-    let main = format!("{src}/main.rs");
-    let order: [&str; 2] = if from_path == main {
-        [&main, &lib]
-    } else {
-        [&lib, &main]
-    };
-    order.iter().find_map(|root| {
+    // A workspace member's `src/` is returned for any file of the
+    // member, including `tests/it.rs`; only files under `src/` belong
+    // to the library or binary crate.
+    if !from_path.starts_with(&format!("{src}/")) {
+        return None;
+    }
+    let root_file = |path: String| {
         files
             .iter()
-            .find(|file| file.language == Language::Rust && normalize_path(&file.path) == *root)
+            .find(|file| file.language == Language::Rust && normalize_path(&file.path) == path)
             .map(|file| file.file_id)
-    })
+    };
+    let lib = root_file(format!("{src}/lib.rs"));
+    let main = root_file(format!("{src}/main.rs"));
+    if lib == Some(from_file) || main == Some(from_file) {
+        return Some(from_file);
+    }
+    match (lib, main) {
+        (Some(root), None) | (None, Some(root)) => Some(root),
+        (Some(lib), Some(main)) => {
+            let ancestors = rust_mod_ancestors(mod_parents, from_file);
+            match (ancestors.contains(&lib), ancestors.contains(&main)) {
+                (true, false) => Some(lib),
+                (false, true) => Some(main),
+                _ => None,
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+/// Rust file -> the Rust files whose `mod x;` declaration resolved to
+/// it (its parent modules).
+fn rust_mod_parents(files: &[FileFact], imports: &[ImportFact]) -> HashMap<usize, Vec<usize>> {
+    let is_rust = |file_id: usize| {
+        files
+            .get(file_id)
+            .filter(|file| file.file_id == file_id)
+            .or_else(|| files.iter().find(|file| file.file_id == file_id))
+            .is_some_and(|file| file.language == Language::Rust)
+    };
+    let mut parents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for import in imports {
+        let Some(child) = import.resolved_file else {
+            continue;
+        };
+        if import.kind != "mod" || child == import.from_file || !is_rust(import.from_file) {
+            continue;
+        }
+        let entry = parents.entry(child).or_default();
+        if !entry.contains(&import.from_file) {
+            entry.push(import.from_file);
+        }
+    }
+    parents
+}
+
+/// Every file whose chain of `mod` declarations reaches `file`.
+fn rust_mod_ancestors(mod_parents: &HashMap<usize, Vec<usize>>, file: usize) -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![file];
+    while let Some(current) = stack.pop() {
+        for &parent in mod_parents.get(&current).into_iter().flatten() {
+            if seen.insert(parent) {
+                stack.push(parent);
+            }
+        }
+    }
+    seen
 }
 
 /// `self::..` / `super::..` (or bare `self` / `super`): a path relative
@@ -8535,6 +8606,176 @@ int run(void) {
         recursion(
             scan(name, "use crate::types::*;", "Handle", &[lib_types, types]),
             name,
+        );
+    }
+
+    #[test]
+    fn rust_crate_root_item_uses_the_root_that_owns_the_importer() {
+        // `node` (at `node_path`) imports `crate::Handle`. The crate has
+        // `lib.rs` and/or `main.rs`; `Handle` is `Box<Node>` in one root
+        // and `Vec<u8>` in the other, so following the right root makes
+        // `self.h.len()` recursion and following the wrong one does not.
+        const NODE: &str = "use crate::Handle;\n\
+                            struct Node { h: Handle }\n\
+                            impl Node {\n\
+                            \x20   fn len(&self) -> usize { self.h.len() }\n\
+                            }\n";
+        let scan = |name: &str, node_path: &str, files: &[(&str, &str)]| {
+            let mut all = vec![(node_path, NODE)];
+            all.extend_from_slice(files);
+            let report = scan_rust_fixture(name, &all);
+            let len = fixture_function(&report, node_path, "len");
+            let calls = fixture_call_ids(&report, node_path, 4, "len");
+            assert_eq!(calls.len(), 1, "{name}");
+            (fixture_outgoing(&report, len), calls[0], len)
+        };
+        let recursion = |name: &str, node_path: &str, files: &[(&str, &str)]| {
+            let (edges, call, len) = scan(name, node_path, files);
+            assert_eq!(edges, vec![(call, len)], "{name}");
+        };
+        let no_edges = |name: &str, node_path: &str, files: &[(&str, &str)]| {
+            let (edges, _, _) = scan(name, node_path, files);
+            assert_eq!(edges, Vec::new(), "{name}");
+        };
+
+        // Negative (the reported case): `node` belongs to the binary
+        // (`main.rs` declares `mod node;`), whose `Handle` is `Vec<u8>`.
+        // The library's `Box<Node>` alias must not be used.
+        no_edges(
+            "rust-crate-root-owner-bin",
+            "src/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+                (
+                    "src/main.rs",
+                    "mod node;\npub type Handle = Vec<u8>;\nfn main() {}\n",
+                ),
+            ],
+        );
+        // ... also through a nested module of the binary.
+        no_edges(
+            "rust-crate-root-owner-bin-nested",
+            "src/a/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+                (
+                    "src/main.rs",
+                    "mod a;\npub type Handle = Vec<u8>;\nfn main() {}\n",
+                ),
+                ("src/a.rs", "mod node;\n"),
+            ],
+        );
+
+        // Positive: in the same mixed layout, the root that declares the
+        // module is followed, whichever of the two it is.
+        recursion(
+            "rust-crate-root-owner-bin-positive",
+            "src/node.rs",
+            &[
+                ("src/lib.rs", "pub type Handle = Vec<u8>;\n"),
+                (
+                    "src/main.rs",
+                    "mod node;\nuse crate::node::Node;\n\
+                     pub type Handle = Box<Node>;\nfn main() {}\n",
+                ),
+            ],
+        );
+        recursion(
+            "rust-crate-root-owner-lib-positive",
+            "src/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "mod node;\nuse crate::node::Node;\npub type Handle = Box<Node>;\n",
+                ),
+                ("src/main.rs", "pub type Handle = Vec<u8>;\nfn main() {}\n"),
+            ],
+        );
+        recursion(
+            "rust-crate-root-owner-bin-nested-positive",
+            "src/a/node.rs",
+            &[
+                ("src/lib.rs", "pub type Handle = Vec<u8>;\n"),
+                (
+                    "src/main.rs",
+                    "mod a;\nuse crate::a::node::Node;\n\
+                     pub type Handle = Box<Node>;\nfn main() {}\n",
+                ),
+                ("src/a/mod.rs", "pub mod node;\n"),
+            ],
+        );
+
+        // Negative: both roots declare `mod node;` (the file is compiled
+        // into each crate, with a different `crate::Handle`): ambiguous.
+        for (name, lib, main) in [
+            (
+                "rust-crate-root-owner-both-lib-box",
+                "mod node;\nuse crate::node::Node;\npub type Handle = Box<Node>;\n",
+                "mod node;\npub type Handle = Vec<u8>;\nfn main() {}\n",
+            ),
+            (
+                "rust-crate-root-owner-both-main-box",
+                "mod node;\npub type Handle = Vec<u8>;\n",
+                "mod node;\nuse crate::node::Node;\n\
+                 pub type Handle = Box<Node>;\nfn main() {}\n",
+            ),
+        ] {
+            no_edges(
+                name,
+                "src/node.rs",
+                &[("src/lib.rs", lib), ("src/main.rs", main)],
+            );
+        }
+        // Negative: neither root declares the module: no owner is known.
+        no_edges(
+            "rust-crate-root-owner-neither",
+            "src/node.rs",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+                ("src/main.rs", "pub type Handle = Vec<u8>;\nfn main() {}\n"),
+            ],
+        );
+
+        // Negative: a file outside `src/` (an integration test, its own
+        // crate) is not part of the library even inside a Cargo package
+        // whose `src/` is known from the manifest.
+        no_edges(
+            "rust-crate-root-owner-outside-src",
+            "tests/node.rs",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub struct Node;\npub type Handle = Box<Node>;\n",
+                ),
+            ],
+        );
+        // Positive: the same package's own module still resolves.
+        recursion(
+            "rust-crate-root-owner-package-positive",
+            "src/node.rs",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "mod node;\nuse crate::node::Node;\npub type Handle = Box<Node>;\n",
+                ),
+            ],
         );
     }
 
