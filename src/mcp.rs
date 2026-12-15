@@ -794,7 +794,7 @@ fn architecture_tool(args: &Value, state: &mut McpState) -> Result<Value> {
                 "attack_surface_ratio": health.metrics.architecture.attack_surface_ratio,
                 "total_graph_files": health.metrics.architecture.total_graph_files,
                 "average_distance_from_main_sequence": health.metrics.architecture.average_distance_from_main_sequence,
-                "cycle_total": health.metrics.architecture.cycles.len(),
+                "cycle_total": health.metrics.architecture.cycle_total(),
                 "upward_violation_total": health.metrics.architecture.upward_violations.len(),
                 "unstable_module_total": health.metrics.architecture.unstable_modules.len(),
                 "stable_foundation_total": health.metrics.architecture.stable_foundations.len(),
@@ -829,7 +829,7 @@ fn architecture_tool(args: &Value, state: &mut McpState) -> Result<Value> {
             "unstable_modules": limited(&health.metrics.architecture.unstable_modules, limit),
             "stable_foundations": limited(&health.metrics.architecture.stable_foundations, limit),
             "distance_metrics": limited(&health.metrics.architecture.distance_metrics, limit),
-            "cycle_total": health.metrics.architecture.cycles.len(),
+            "cycle_total": health.metrics.architecture.cycle_total(),
             "upward_violation_total": health.metrics.architecture.upward_violations.len(),
             "unstable_module_total": health.metrics.architecture.unstable_modules.len(),
             "stable_foundation_total": health.metrics.architecture.stable_foundations.len(),
@@ -868,7 +868,7 @@ fn cycles_tool(args: &Value) -> Result<Value> {
         "root": root,
         "cycles": limited(&health.metrics.architecture.cycles, limit),
         "limit": limit,
-        "total": health.metrics.architecture.cycles.len()
+        "total": health.metrics.architecture.cycle_total()
     }))
 }
 
@@ -1630,7 +1630,7 @@ fn what_if_health_summary(health: &crate::HealthSummary) -> Value {
         "rules": health.rules.len(),
         "max_blast_radius": health.metrics.architecture.max_blast_radius,
         "max_non_foundation_blast_radius": health.metrics.architecture.max_non_foundation_blast_radius,
-        "cycles": health.metrics.architecture.cycles.len(),
+        "cycles": health.metrics.architecture.cycle_total(),
         "upward_violations": health.metrics.architecture.upward_violations.len(),
         "cross_unstable_edges": health.metrics.coupling.cross_unstable_edges,
         "cross_unstable_ratio": health.metrics.coupling.cross_unstable_ratio
@@ -3381,6 +3381,83 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// Writes `pairs` disjoint two-header include cycles
+    /// (`pNNa.h <-> pNNb.h`) into a fresh temp directory.
+    fn write_disjoint_cycle_fixture(tag: &str, pairs: usize) -> std::path::PathBuf {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("raysense-{tag}-{suffix}"));
+        std::fs::create_dir_all(&root).unwrap();
+        for pair in 0..pairs {
+            let a = format!("p{pair:02}a.h");
+            let b = format!("p{pair:02}b.h");
+            std::fs::write(root.join(&a), format!("#include \"{b}\"\nint a{pair};\n")).unwrap();
+            std::fs::write(root.join(&b), format!("#include \"{a}\"\nint b{pair};\n")).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn cycle_count_consumers_report_totals_beyond_display_cap() {
+        let root = write_disjoint_cycle_fixture("cycle-total", 25);
+        let path = root.to_string_lossy().to_string();
+
+        let cycles = cycles_tool(&json!({"path": path})).unwrap();
+        assert_eq!(cycles["total"], json!(25));
+        let listed = cycles["cycles"].as_array().unwrap();
+        assert_eq!(listed.len(), crate::health::MAX_DISPLAYED_CYCLES);
+        assert!(listed.iter().all(|c| c.as_array().unwrap().len() == 2));
+        // `limit` trims the listing further but never the total.
+        let limited_cycles = cycles_tool(&json!({"path": path, "limit": 3})).unwrap();
+        assert_eq!(limited_cycles["cycles"].as_array().unwrap().len(), 3);
+        assert_eq!(limited_cycles["total"], json!(25));
+
+        let mut state = McpState::default();
+        let summary = architecture_tool(&json!({"path": path}), &mut state).unwrap();
+        assert_eq!(summary["summary"]["cycle_total"], json!(25));
+        let detail = architecture_tool(&json!({"path": path, "detail": true}), &mut state).unwrap();
+        assert_eq!(detail["architecture"]["cycle_total"], json!(25));
+        assert_eq!(
+            detail["architecture"]["cycles"].as_array().unwrap().len(),
+            crate::health::MAX_DISPLAYED_CYCLES
+        );
+
+        // Removing one member breaks exactly one of the 25 cycles; with the
+        // old capped count both sides read 20 and the change was invisible.
+        let what_if = what_if_tool(&json!({
+            "path": path,
+            "action": "remove_file",
+            "file": "p00a.h",
+        }))
+        .unwrap();
+        assert_eq!(what_if["before"]["cycles"], json!(25));
+        assert_eq!(what_if["after"]["cycles"], json!(24));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cycle_count_consumers_agree_with_display_below_cap() {
+        let root = write_disjoint_cycle_fixture("cycle-total-small", 3);
+        let path = root.to_string_lossy().to_string();
+        let cycles = cycles_tool(&json!({"path": path})).unwrap();
+        assert_eq!(cycles["total"], json!(3));
+        assert_eq!(cycles["cycles"].as_array().unwrap().len(), 3);
+        let mut state = McpState::default();
+        let summary = architecture_tool(&json!({"path": path}), &mut state).unwrap();
+        assert_eq!(summary["summary"]["cycle_total"], json!(3));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let empty = write_disjoint_cycle_fixture("cycle-total-none", 0);
+        let path = empty.to_string_lossy().to_string();
+        let cycles = cycles_tool(&json!({"path": path})).unwrap();
+        assert_eq!(cycles["total"], json!(0));
+        assert_eq!(cycles["cycles"], json!([]));
+        std::fs::remove_dir_all(&empty).unwrap();
     }
 
     #[test]

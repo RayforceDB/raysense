@@ -1415,7 +1415,7 @@ pub(crate) fn visualization_html(
         .unwrap_or_else(|| report.snapshot.root.to_string_lossy().into_owned());
     let arch = &health.metrics.architecture;
     let evo = &health.metrics.evolution;
-    let cycles = arch.cycles.len();
+    let cycles = arch.cycle_total();
     let upward = arch.upward_violations.len();
     let max_blast = arch.max_blast_radius;
     let attack_pct = arch.attack_surface_ratio * 100.0;
@@ -3577,6 +3577,28 @@ mod tests {
         assert!(html.contains("id=\"raysense-telemetry\""));
         assert!(html.contains("\"churn\""), "files JSON should carry churn");
         assert!(html.contains("class=\"app\""));
+    }
+
+    #[test]
+    fn visualization_html_shows_full_cycle_total_beyond_display_cap() {
+        let root = temp_root("viz-cycle-total");
+        fs::create_dir_all(&root).unwrap();
+        for pair in 0..23 {
+            let a = format!("p{pair:02}a.h");
+            let b = format!("p{pair:02}b.h");
+            fs::write(root.join(&a), format!("#include \"{b}\"\n")).unwrap();
+            fs::write(root.join(&b), format!("#include \"{a}\"\n")).unwrap();
+        }
+        let report = crate::scan_path(&root).unwrap();
+        let health = crate::compute_health(&report);
+        assert_eq!(health.metrics.architecture.cycles.len(), 20);
+        assert_eq!(health.metrics.architecture.cycle_total(), 23);
+        let html = visualization_html(&report, &health);
+        assert!(
+            html.contains(r#"<span class="k">cycles</span><span class="v">23</span>"#),
+            "architecture panel must show the uncapped cycle total"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
