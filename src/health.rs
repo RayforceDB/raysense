@@ -5269,6 +5269,49 @@ extensions = ["min"]
     }
 
     #[test]
+    fn groups_cycle_members_into_one_component() {
+        let files = vec![
+            file(0, "src/a.rs"),
+            file(1, "src/b.rs"),
+            file(2, "src/c.rs"),
+            file(3, "src/d.rs"),
+        ];
+        // a <-> b, c -> a (outside the cycle), d isolated.
+        let imports = vec![
+            import(0, 0, Some(1), ImportResolution::Local),
+            import(1, 1, Some(0), ImportResolution::Local),
+            import(2, 2, Some(0), ImportResolution::Local),
+        ];
+        let graph = compute_graph_metrics(&files, &imports);
+        let report = ScanReport {
+            snapshot: SnapshotFact {
+                snapshot_id: "test".to_string(),
+                root: PathBuf::from("."),
+                file_count: files.len(),
+                function_count: 0,
+                import_count: imports.len(),
+                call_count: 0,
+            },
+            files,
+            functions: Vec::new(),
+            entry_points: Vec::new(),
+            imports,
+            calls: Vec::new(),
+            call_edges: Vec::new(),
+            types: Vec::new(),
+            trait_impls: Vec::new(),
+            graph,
+        };
+
+        let health = compute_health(&report);
+
+        assert_eq!(
+            health.metrics.architecture.cycles,
+            vec![vec!["src/a.rs".to_string(), "src/b.rs".to_string()]]
+        );
+    }
+
+    #[test]
     fn flags_production_dependencies_on_test_paths() {
         let files = vec![file(0, "src/a.c"), file(1, "test/test.h")];
         let imports = vec![import(0, 0, Some(1), ImportResolution::Local)];
@@ -6157,6 +6200,7 @@ order = 2
             caller_function,
             target: target.to_string(),
             line: 1,
+            method_receiver: false,
         }
     }
 
