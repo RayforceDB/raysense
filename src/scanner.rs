@@ -262,13 +262,7 @@ pub fn scan_path_with_config(
 
     let alias_map = build_alias_map(&root, &config);
     apply_alias_rewrites(&mut imports, &files, &alias_map);
-    resolve_imports(
-        &files,
-        &mut imports,
-        &config,
-        &workspace,
-        &method_scope.inline_modules,
-    );
+    resolve_imports(&files, &mut imports, &config, &workspace, &method_scope);
     let call_edges = resolve_call_edges(&files, &functions, &calls, &method_scope);
 
     let snapshot_id = snapshot_id(&files);
@@ -3432,7 +3426,7 @@ fn resolve_imports(
     imports: &mut [ImportFact],
     config: &RaysenseConfig,
     workspace: &crate::workspace::WorkspaceMap,
-    rust_inline_modules: &HashMap<usize, HashSet<String>>,
+    rust_scope: &RustMethodScope,
 ) {
     let mut by_path = HashMap::new();
     let mut by_module = HashMap::new();
@@ -3453,7 +3447,16 @@ fn resolve_imports(
         import.resolved_file = if from_file.language == Language::Rust
             && rust_target_is_module_relative(&import.target)
         {
-            resolve_rust_module_relative_import(from_file, import, &by_path, rust_inline_modules)
+            RustRelativeResolver {
+                by_path: &by_path,
+                by_module: &by_module,
+                include_roots: &profile.include_roots,
+                config,
+                workspace,
+                files: &file_by_id,
+                scope: rust_scope,
+            }
+            .resolve(from_file, import.target.trim(), RUST_USE_HOPS)
         } else {
             resolve_import(
                 from_file,
@@ -3501,6 +3504,16 @@ struct RustMethodScope {
     /// (`mod b { .. }` -> `b`, nested `mod outer { mod b {} }` ->
     /// `outer`, `outer::b`). `mod b;` declarations are not included.
     inline_modules: HashMap<usize, HashSet<String>>,
+    /// (file_id, alias name) -> shape of the aliased type for a
+    /// non-generic module-level `type Alias = Child;`. `None` when the
+    /// file declares the name twice (in different inline modules).
+    type_aliases: HashMap<(usize, String), Option<RustTypeShape>>,
+    /// alias name -> files declaring a module-level alias of that name.
+    alias_files: HashMap<String, Vec<usize>>,
+    /// file_id -> names bound by the file's own top-level `use` items
+    /// (`use crate::backend as b;` -> `b` -> `crate::backend`). Items in
+    /// inline modules or function bodies are not included.
+    use_bindings: HashMap<usize, HashMap<String, String>>,
 }
 
 /// A call site, keyed the way both the call extractor and the scope walk
@@ -3580,8 +3593,8 @@ impl RustMethodScope {
         self.receiver_type(call_site, owner).is_some_and(|name| {
             name == "Self"
                 || match &owner.ty {
-                    Some(ty) => ty == name,
-                    None => owner.tr.as_deref() == Some(name),
+                    Some(ty) => *ty == name,
+                    None => owner.tr.as_deref() == Some(name.as_str()),
                 }
         })
     }
@@ -3589,24 +3602,73 @@ impl RustMethodScope {
     /// Declared type head of the receiver recorded at a same-name call
     /// site (`Vec` for `self.next.len()` with `next: Vec<u8>`), or `None`
     /// when no receiver is recorded there or its type is not declared.
-    fn receiver_type<'s>(
-        &'s self,
-        call_site: &RustCallSite,
-        owner: &RustMethodOwner,
-    ) -> Option<&'s str> {
+    /// Module-level type aliases are looked through (`child: Alias` with
+    /// `type Alias = Child;` -> `Child`).
+    fn receiver_type(&self, call_site: &RustCallSite, owner: &RustMethodOwner) -> Option<String> {
+        let file_id = call_site.0;
         match self.same_name_receivers.get(call_site)? {
             RustReceiver::SelfField { field, element } => {
-                let shape = self
-                    .fields_of(call_site.0, owner.ty.as_ref()?)?
-                    .get(field)?;
+                let shape = self.fields_of(file_id, owner.ty.as_ref()?)?.get(field)?;
                 if *element {
-                    shape.element.as_deref()
+                    self.resolve_element(file_id, shape)
                 } else {
-                    shape.direct.as_deref()
+                    self.resolve_direct(file_id, shape.direct.as_deref()?)
                 }
             }
-            RustReceiver::Declared(name) => Some(name),
+            RustReceiver::Declared(name) => self.resolve_direct(file_id, name),
             RustReceiver::Unknown => None,
+        }
+    }
+
+    /// Hops through aliases before giving up on a cyclic or very deep
+    /// chain (`type A = B; type B = A;` does not compile, but is cheap
+    /// to guard against).
+    const ALIAS_HOPS: usize = 8;
+
+    /// `name`, or the head it aliases, followed through alias chains.
+    /// `None` when the alias names something without a head (`[u8; 4]`,
+    /// a tuple) or the chain does not end.
+    fn resolve_direct(&self, file_id: usize, name: &str) -> Option<String> {
+        let mut name = name.to_string();
+        for _ in 0..Self::ALIAS_HOPS {
+            match self.alias_shape(file_id, &name) {
+                None => return Some(name),
+                Some(shape) => name = shape.direct.clone()?,
+            }
+        }
+        None
+    }
+
+    /// Element head of `shape`, looking through aliases on both sides:
+    /// `Vec<Alias>` -> `Alias` -> `Child`, and a field declared as
+    /// `Kids` with `type Kids = Vec<Child>;` -> `Child`.
+    fn resolve_element(&self, file_id: usize, shape: &RustTypeShape) -> Option<String> {
+        let mut shape = shape;
+        for _ in 0..Self::ALIAS_HOPS {
+            if let Some(element) = &shape.element {
+                return self.resolve_direct(file_id, element);
+            }
+            shape = self.alias_shape(file_id, shape.direct.as_deref()?)?;
+        }
+        None
+    }
+
+    /// Shape a type alias `name` stands for, as seen from `file_id`: the
+    /// alias that file declares, else the only alias of that name in the
+    /// project, provided no `struct` of that name exists to confuse it
+    /// with. Ambiguous names resolve to nothing, so the name is kept as
+    /// written.
+    fn alias_shape(&self, file_id: usize, name: &str) -> Option<&RustTypeShape> {
+        let key = (file_id, name.to_string());
+        if let Some(shape) = self.type_aliases.get(&key) {
+            return shape.as_ref();
+        }
+        if self.struct_fields.contains_key(&key) || self.struct_files.contains_key(name) {
+            return None;
+        }
+        match self.alias_files.get(name)?.as_slice() {
+            [only] => self.type_aliases.get(&(*only, name.to_string()))?.as_ref(),
+            _ => None,
         }
     }
 
@@ -3638,7 +3700,8 @@ impl RustMethodScope {
         let candidate_owner = self.owners.get(&candidate);
         match self.receiver_type(call_site, owner) {
             Some(name) => candidate_owner.is_some_and(|candidate| {
-                candidate.ty.as_deref() == Some(name) || candidate.tr.as_deref() == Some(name)
+                candidate.ty.as_deref() == Some(name.as_str())
+                    || candidate.tr.as_deref() == Some(name.as_str())
             }),
             None => match &owner.ty {
                 Some(ty) => candidate_owner.and_then(|candidate| candidate.ty.as_ref()) != Some(ty),
@@ -3764,6 +3827,12 @@ impl RustScopeWalk<'_> {
                 nested_owner = Some(Some(RustMethodOwner { ty: None, tr: name }));
             }
             "struct_item" => self.collect_struct_fields(node),
+            // Associated types (`type Output = X;` in an `impl`) are not
+            // module-level aliases.
+            "type_item" if owner.is_none() => self.collect_type_alias(node),
+            "use_declaration" if node.parent().is_some_and(|p| p.kind() == "source_file") => {
+                self.collect_use_bindings(node);
+            }
             "mod_item" if node.child_by_field_name("body").is_some() => {
                 self.collect_inline_module(node);
             }
@@ -3882,6 +3951,75 @@ impl RustScopeWalk<'_> {
             // A second `struct Node` in the same file: ambiguous.
             .and_modify(|existing| *existing = None)
             .or_insert(Some(fields));
+    }
+
+    /// `type Alias = Child;` outside any function body. Generic aliases
+    /// (`type Link<T> = Box<T>;`) are skipped: their head may be a
+    /// parameter.
+    fn collect_type_alias(&mut self, node: Node<'_>) {
+        let content = self.content;
+        let mut ancestor = node.parent();
+        while let Some(item) = ancestor {
+            if item.kind() == "function_item" {
+                return;
+            }
+            ancestor = item.parent();
+        }
+        if node.child_by_field_name("type_parameters").is_some() {
+            return;
+        }
+        let (Some(name), Some(ty)) = (
+            node.child_by_field_name("name")
+                .and_then(|name| node_text(content, name)),
+            node.child_by_field_name("type"),
+        ) else {
+            return;
+        };
+        let files = self.scope.alias_files.entry(name.clone()).or_default();
+        if !files.contains(&self.file_id) {
+            files.push(self.file_id);
+        }
+        let shape = rust_type_shape(content, ty, &name);
+        self.scope
+            .type_aliases
+            .entry((self.file_id, name))
+            // Declared twice in one file (different inline modules).
+            .and_modify(|existing| *existing = None)
+            .or_insert(Some(shape));
+    }
+
+    /// Names a top-level `use` binds in the file's own module:
+    /// `use crate::backend as b;` -> `b`, `use crate::backend;` ->
+    /// `backend`, `use crate::{x::{self as y}};` -> `y` -> `crate::x`.
+    /// Globs and `as _` bind no usable name.
+    fn collect_use_bindings(&mut self, node: Node<'_>) {
+        let Some(argument) = node
+            .child_by_field_name("argument")
+            .and_then(|argument| node_text(self.content, argument))
+        else {
+            return;
+        };
+        let argument: String = argument
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(":: ", "::")
+            .replace(" ::", "::");
+        for (path, alias) in expand_brace_targets_with_aliases(&argument) {
+            let path = path.strip_suffix("::self").unwrap_or(&path).to_string();
+            let Some(last) = path.rsplit("::").next().map(str::to_string) else {
+                continue;
+            };
+            let name = alias.unwrap_or(last);
+            if name == "_" || name == "*" || name.contains(['{', '}', '*']) || path.contains('{') {
+                continue;
+            }
+            self.scope
+                .use_bindings
+                .entry(self.file_id)
+                .or_default()
+                .insert(name, path);
+        }
     }
 
     /// Record the receiver of `recv.m(..)` when the enclosing method is
@@ -4315,16 +4453,20 @@ fn resolve_call_edges(
             // A rejected recursion does not fall through to another
             // type's method of the same name either.
             let call_site: RustCallSite = (call.file_id, call.line, call.target.clone(), ordinal);
+            // A receiver declared as the method's own type *is* the
+            // recursion: same-named methods of other types are not
+            // alternatives, and keeping them would make the target
+            // ambiguous and drop the edge.
             let recursive = method_scope.is_self_recursive(&call_site, caller_function);
             scoped = callees
                 .iter()
                 .copied()
                 .filter(|candidate| {
-                    if *candidate == caller_function {
-                        recursive
+                    if recursive {
+                        *candidate == caller_function
                     } else {
-                        recursive
-                            || method_scope.may_target_after_rejected_recursion(
+                        *candidate != caller_function
+                            && method_scope.may_target_after_rejected_recursion(
                                 &call_site,
                                 caller_function,
                                 *candidate,
@@ -4455,25 +4597,76 @@ fn resolve_import(
 /// [`resolve_import`], which would strip the prefix and match any file
 /// of that name (`super::b` -> `src/b.rs`). The parent module's own
 /// file only matches a path through a child module (`super::b::run`)
-/// when that file declares `b` inline.
-fn resolve_rust_module_relative_import(
-    from_file: &FileFact,
-    import: &ImportFact,
-    by_path: &HashMap<String, usize>,
-    rust_inline_modules: &HashMap<usize, HashSet<String>>,
-) -> Option<usize> {
-    rust_module_relative_files(&from_file.path, import.target.trim())
-        .into_iter()
-        .find_map(|candidate| {
-            let file_id = by_path.get(&candidate.path).copied()?;
-            match &candidate.inline_module {
-                None => Some(file_id),
-                Some(module) => rust_inline_modules
+/// when that file declares `b` inline, or binds `b` with a top-level
+/// `use` (`use crate::backend as b;`): then the path is followed through
+/// that binding (`crate::backend::run`) from the parent file, and stays
+/// unresolved when the binding names nothing in the scan.
+struct RustRelativeResolver<'a> {
+    by_path: &'a HashMap<String, usize>,
+    by_module: &'a HashMap<String, usize>,
+    include_roots: &'a [PathBuf],
+    config: &'a RaysenseConfig,
+    workspace: &'a crate::workspace::WorkspaceMap,
+    files: &'a HashMap<usize, &'a FileFact>,
+    scope: &'a RustMethodScope,
+}
+
+/// `use` bindings followed for one path before giving up (a chain of
+/// re-exports through parent modules).
+const RUST_USE_HOPS: usize = 4;
+
+impl RustRelativeResolver<'_> {
+    fn resolve(&self, from_file: &FileFact, target: &str, hops: usize) -> Option<usize> {
+        rust_module_relative_files(&from_file.path, target)
+            .into_iter()
+            .find_map(|candidate| {
+                let file_id = self.by_path.get(&candidate.path).copied()?;
+                let Some(module) = &candidate.inline_module else {
+                    return Some(file_id);
+                };
+                if self
+                    .scope
+                    .inline_modules
                     .get(&file_id)
                     .is_some_and(|modules| modules.contains(module))
-                    .then_some(file_id),
-            }
-        })
+                {
+                    return Some(file_id);
+                }
+                let bound = self.scope.use_bindings.get(&file_id)?.get(module)?;
+                self.resolve_through_binding(file_id, bound, &candidate.after_module, hops)
+            })
+    }
+
+    /// `super::b::run` where the parent file `parent` has `use <bound>
+    /// as b;`: resolve `<bound>::run` as if written in `parent`.
+    fn resolve_through_binding(
+        &self,
+        parent: usize,
+        bound: &str,
+        after: &str,
+        hops: usize,
+    ) -> Option<usize> {
+        let hops = hops.checked_sub(1)?;
+        let parent_file = self.files.get(&parent).copied()?;
+        let target = if after.is_empty() {
+            bound.to_string()
+        } else {
+            format!("{bound}::{after}")
+        };
+        if rust_target_is_module_relative(&target) {
+            return self.resolve(parent_file, &target, hops);
+        }
+        let rewritten = new_import(parent, &target, "use");
+        resolve_import(
+            parent_file,
+            &rewritten,
+            self.by_path,
+            self.by_module,
+            self.include_roots,
+            self.config,
+            self.workspace,
+        )
+    }
 }
 
 fn import_candidates(
@@ -4694,6 +4887,10 @@ struct RustRelativeCandidate {
     /// neither `b.rs`, `b/mod.rs` nor an inline `b`, the path names
     /// nothing in the scan and must not land on the parent file.
     inline_module: Option<String>,
+    /// With `inline_module`: the path after that module
+    /// (`super::b::x::run` -> `x::run`), for following a `use` binding
+    /// of the module name in the parent file.
+    after_module: String,
 }
 
 /// See [`rust_module_relative_candidates`].
@@ -4734,6 +4931,7 @@ fn rust_module_relative_files(from_path: &Path, target: &str) -> Vec<RustRelativ
     let file = |path: PathBuf| RustRelativeCandidate {
         path: normalize_path(path),
         inline_module: None,
+        after_module: String::new(),
     };
     let mut candidates = Vec::new();
     for n in (1..=modules.len()).rev() {
@@ -4757,9 +4955,11 @@ fn rust_module_relative_files(from_path: &Path, target: &str) -> Vec<RustRelativ
             rest.len() >= 2 && first.starts_with(|ch: char| ch.is_ascii_lowercase() || ch == '_')
         })
         .map(|first| first.to_string());
+    let after_module = rest.get(1..).unwrap_or_default().join("::");
     let parent_file = |path: PathBuf| RustRelativeCandidate {
         path: normalize_path(path),
         inline_module: through.clone(),
+        after_module: after_module.clone(),
     };
     if let (Some(dir), Some(name)) = (anchor.parent(), anchor.file_name()) {
         let name = name.to_string_lossy();
@@ -6366,7 +6566,7 @@ int run(void) {
             &mut imports,
             &RaysenseConfig::default(),
             &crate::workspace::WorkspaceMap::default(),
-            &HashMap::new(),
+            &RustMethodScope::default(),
         );
 
         assert_eq!(imports[0].resolved_file, Some(1));
@@ -6390,7 +6590,7 @@ int run(void) {
             &mut imports,
             &RaysenseConfig::default(),
             &crate::workspace::WorkspaceMap::default(),
-            &HashMap::new(),
+            &RustMethodScope::default(),
         );
 
         assert_eq!(imports[0].resolved_file, Some(1));
@@ -6412,7 +6612,7 @@ int run(void) {
             &mut imports,
             &RaysenseConfig::default(),
             &crate::workspace::WorkspaceMap::default(),
-            &HashMap::new(),
+            &RustMethodScope::default(),
         );
 
         assert_eq!(imports[0].resolved_file, Some(1));
@@ -6429,7 +6629,7 @@ int run(void) {
             &mut imports,
             &RaysenseConfig::default(),
             &crate::workspace::WorkspaceMap::default(),
-            &HashMap::new(),
+            &RustMethodScope::default(),
         );
 
         assert_eq!(imports[0].resolved_file, None);
@@ -6455,7 +6655,7 @@ int run(void) {
             &mut imports,
             &RaysenseConfig::default(),
             &crate::workspace::WorkspaceMap::default(),
-            &HashMap::new(),
+            &RustMethodScope::default(),
         );
 
         assert_eq!(imports[0].resolution, ImportResolution::System);
@@ -7830,6 +8030,294 @@ int run(void) {
         // A guard that only *uses* `n` binds nothing: guard and arm body
         // both see the parameter.
         assert_eq!(self_edges("ok", 8), vec![0, 1]);
+    }
+
+    #[test]
+    fn rust_type_alias_field_delegates_to_the_aliased_type() {
+        let child = (
+            "src/child.rs",
+            "pub struct Child;\n\
+             impl Child {\n\
+             \x20   pub fn width(&self) -> usize { 1 }\n\
+             }\n",
+        );
+        let other = (
+            "src/other.rs",
+            "pub struct Other;\n\
+             impl Other {\n\
+             \x20   pub fn width(&self) -> usize { 2 }\n\
+             }\n",
+        );
+        let report = scan_rust_fixture(
+            "rust-alias-field",
+            &[
+                ("src/lib.rs", "mod child;\nmod other;\nmod parent;\n"),
+                child,
+                other,
+                (
+                    "src/parent.rs",
+                    "use crate::child::Child;\n\
+                     use crate::other::Other;\n\
+                     type Alias = Child;\n\
+                     pub struct Parent { child: Alias, kids: Vec<Alias>, o: Other }\n\
+                     impl Parent {\n\
+                     \x20   pub fn width(&self) -> usize { self.child.width() }\n\
+                     \x20   pub fn walk(&self) { for k in &self.kids { k.walk(); } }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let width = fixture_function(&report, "src/parent.rs", "width");
+        let child_width = fixture_function(&report, "src/child.rs", "width");
+        let calls = fixture_call_ids(&report, "src/parent.rs", 6, "width");
+        // Positive: `child: Alias` with `type Alias = Child;` is a
+        // `Child`, so the delegation reaches `Child::width` and nothing
+        // else: not the caller, not the visible `Other::width`.
+        assert_eq!(
+            fixture_outgoing(&report, width),
+            vec![(calls[0], child_width)]
+        );
+        // `Vec<Alias>` element: `Child` has no `walk`, and `Parent::walk`
+        // is not recursion.
+        let walk = fixture_function(&report, "src/parent.rs", "walk");
+        assert_eq!(fixture_outgoing(&report, walk), Vec::new());
+
+        // Negative: an alias of a foreign type (`type Alias = Vec<u8>;`)
+        // still rejects both the caller and every same-named method.
+        let foreign = scan_rust_fixture(
+            "rust-alias-foreign",
+            &[
+                ("src/lib.rs", "mod child;\nmod other;\nmod parent;\n"),
+                child,
+                other,
+                (
+                    "src/parent.rs",
+                    "use crate::child::Child;\n\
+                     use crate::other::Other;\n\
+                     type Alias = String;\n\
+                     pub struct Parent { child: Alias, c: Child, o: Other }\n\
+                     impl Parent {\n\
+                     \x20   pub fn width(&self) -> usize { self.child.width() }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let width = fixture_function(&foreign, "src/parent.rs", "width");
+        assert_eq!(fixture_outgoing(&foreign, width), Vec::new());
+
+        // Positive: `type Link = Box<Parent>;` is the method's own type.
+        let own = scan_rust_fixture(
+            "rust-alias-own",
+            &[
+                ("src/lib.rs", "mod child;\nmod parent;\n"),
+                child,
+                (
+                    "src/parent.rs",
+                    "use crate::child::Child;\n\
+                     type Link = Box<Parent>;\n\
+                     pub struct Parent { next: Link, c: Child }\n\
+                     impl Parent {\n\
+                     \x20   pub fn width(&self) -> usize { self.next.width() }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let width = fixture_function(&own, "src/parent.rs", "width");
+        let calls = fixture_call_ids(&own, "src/parent.rs", 5, "width");
+        assert_eq!(fixture_outgoing(&own, width), vec![(calls[0], width)]);
+    }
+
+    #[test]
+    fn rust_super_path_through_a_parent_use_alias() {
+        let a = "pub fn go() { super::b::run(); }\n";
+        // Positive: `net/mod.rs` renames `crate::backend` to `b`, so the
+        // child's `super::b::run` is `backend::run`, in `src/backend.rs`.
+        let report = scan_rust_fixture(
+            "rust-super-use-alias",
+            &[
+                ("src/lib.rs", "mod net;\nmod backend;\n"),
+                ("src/backend.rs", "pub fn run() {}\n"),
+                ("src/net/mod.rs", "mod a;\nuse crate::backend as b;\n"),
+                ("src/net/a.rs", a),
+            ],
+        );
+        assert_eq!(
+            fixture_import(&report, "src/net/a.rs", "super::b::run").as_deref(),
+            Some("src/backend.rs")
+        );
+        assert_eq!(report.graph.cycle_count, 0);
+
+        // Positive: a plain `use crate::backend;` binds `backend`, also when `pub`.
+        let plain = scan_rust_fixture(
+            "rust-super-use-plain",
+            &[
+                ("src/lib.rs", "mod net;\nmod backend;\n"),
+                ("src/backend.rs", "pub fn run() {}\n"),
+                ("src/net/mod.rs", "mod a;\npub use crate::backend;\n"),
+                ("src/net/a.rs", "pub fn go() { super::backend::run(); }\n"),
+            ],
+        );
+        assert_eq!(
+            fixture_import(&plain, "src/net/a.rs", "super::backend::run").as_deref(),
+            Some("src/backend.rs")
+        );
+
+        // Negative: the alias binds `c`, not `b`; `b` names nothing.
+        let other_name = scan_rust_fixture(
+            "rust-super-use-other-name",
+            &[
+                ("src/lib.rs", "mod net;\nmod backend;\nmod b;\n"),
+                ("src/backend.rs", "pub fn run() {}\n"),
+                ("src/b.rs", "pub fn run() {}\n"),
+                ("src/net/mod.rs", "mod a;\nuse crate::backend as c;\n"),
+                ("src/net/a.rs", a),
+            ],
+        );
+        assert_eq!(
+            fixture_import(&other_name, "src/net/a.rs", "super::b::run"),
+            None
+        );
+
+        // Negative: an alias whose target is not in the scan stays
+        // unresolved rather than landing on the parent file.
+        let external = scan_rust_fixture(
+            "rust-super-use-external",
+            &[
+                ("src/lib.rs", "mod net;\n"),
+                ("src/net/mod.rs", "mod a;\nuse std::collections as b;\n"),
+                ("src/net/a.rs", a),
+            ],
+        );
+        assert_eq!(
+            fixture_import(&external, "src/net/a.rs", "super::b::run"),
+            None
+        );
+        assert_eq!(external.graph.cycle_count, 0);
+
+        // Negative: the alias in a *sibling* file does not apply.
+        let sibling = scan_rust_fixture(
+            "rust-super-use-sibling",
+            &[
+                ("src/lib.rs", "mod net;\nmod backend;\n"),
+                ("src/backend.rs", "pub fn run() {}\n"),
+                ("src/net/mod.rs", "mod a;\nmod s;\n"),
+                ("src/net/s.rs", "use crate::backend as b;\n"),
+                ("src/net/a.rs", a),
+            ],
+        );
+        assert_eq!(
+            fixture_import(&sibling, "src/net/a.rs", "super::b::run"),
+            None
+        );
+    }
+
+    #[test]
+    fn rust_shadowed_receivers_list_every_outgoing_edge() {
+        let other = (
+            "src/other.rs",
+            "pub struct Other;\n\
+             impl Other {\n\
+             \x20   pub fn len(&self) -> usize { 0 }\n\
+             }\n",
+        );
+        // `n` is the `&Node` / `&Tree` parameter in the last call of each
+        // line, and a `String` bound by the match guard / let chain in
+        // the other two.
+        let node_len = "    fn len(&self, n: &Node, s: Option<String>) -> usize { match s { Some(n) if n.len() > 0 => n.len(), _ => n.len(n, None) } }\n";
+        let tree_len = "    fn len(&self, n: &Tree, s: Option<String>) -> usize { if let Some(n) = s.as_ref() && n.len() > 0 { n.len() } else { n.len(n, None) } }\n";
+
+        // Each type in its own file; `Other::len` is visible from both.
+        let split = scan_rust_fixture(
+            "rust-shadowed-complete-split",
+            &[
+                ("src/lib.rs", "mod node;\nmod tree;\nmod other;\n"),
+                other,
+                (
+                    "src/node.rs",
+                    &format!("use crate::other::Other;\npub struct Node {{ o: Other }}\nimpl Node {{\n{node_len}}}\n"),
+                ),
+                (
+                    "src/tree.rs",
+                    &format!("use crate::other::Other;\npub struct Tree {{ o: Other }}\nimpl Tree {{\n{tree_len}}}\n"),
+                ),
+            ],
+        );
+        let other_len = fixture_function(&split, "src/other.rs", "len");
+        for file in ["src/node.rs", "src/tree.rs"] {
+            let caller = fixture_function(&split, file, "len");
+            let calls = fixture_call_ids(&split, file, 4, "len");
+            assert_eq!(calls.len(), 3, "{file}");
+            // Complete outgoing set. The parameter call is the one
+            // recursion edge. The shadowed `String` receivers are
+            // undeclared, so they never recurse, but the name +
+            // visibility heuristic for undeclared receivers still links
+            // them to the visible `Other::len`: a known false positive
+            // (no type inference), pinned so any change is deliberate.
+            assert_eq!(
+                fixture_outgoing(&split, caller),
+                vec![
+                    (calls[0], other_len),
+                    (calls[1], other_len),
+                    (calls[2], caller)
+                ],
+                "{file}"
+            );
+        }
+
+        // Both types in one file. The recursion must survive a second,
+        // visible same-named method in the caller's own file (it used to
+        // be kept as an alternative, making the target ambiguous and
+        // dropping the self-edge); the shadowed receivers fall to the
+        // same-file `len` of the *other* type, again by name only.
+        let joined = scan_rust_fixture(
+            "rust-shadowed-complete-joined",
+            &[
+                ("src/lib.rs", "mod node;\nmod other;\n"),
+                other,
+                (
+                    "src/node.rs",
+                    &format!(
+                        "use crate::other::Other;\npub struct Node {{ o: Other }}\nimpl Node {{\n{node_len}}}\n\
+                         pub struct Tree;\nimpl Tree {{\n{tree_len}}}\n"
+                    ),
+                ),
+            ],
+        );
+        let lens: Vec<usize> = joined
+            .functions
+            .iter()
+            .filter(|function| {
+                function.name == "len"
+                    && joined.files[function.file_id].path.ends_with("src/node.rs")
+            })
+            .map(|function| function.function_id)
+            .collect();
+        assert_eq!(lens.len(), 2);
+        let (node, tree) = (lens[0], lens[1]);
+        let node_calls = fixture_call_ids(&joined, "src/node.rs", 4, "len");
+        let tree_calls = fixture_call_ids(&joined, "src/node.rs", 8, "len");
+        assert_eq!(
+            fixture_outgoing(&joined, node),
+            vec![
+                (node_calls[0], tree),
+                (node_calls[1], tree),
+                (node_calls[2], node)
+            ]
+        );
+        assert_eq!(
+            fixture_outgoing(&joined, tree),
+            vec![
+                (tree_calls[0], node),
+                (tree_calls[1], node),
+                (tree_calls[2], tree)
+            ]
+        );
+        // Nothing reaches `Other::len` from the joined file.
+        let other_len = fixture_function(&joined, "src/other.rs", "len");
+        assert!(!joined
+            .call_edges
+            .iter()
+            .any(|edge| edge.callee_function == other_len));
     }
 
     /// Run a full scan against a single in-memory `.rfl` file so the test
