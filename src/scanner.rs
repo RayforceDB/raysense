@@ -263,6 +263,22 @@ pub fn scan_path_with_config(
     let alias_map = build_alias_map(&root, &config);
     apply_alias_rewrites(&mut imports, &files, &alias_map);
     resolve_imports(&files, &mut imports, &config, &workspace, &method_scope);
+    // Where each top-level Rust `use` lands, resolved like any other
+    // import, so a type alias is only followed through the import that
+    // names it (see `RustMethodScope::alias_shape`).
+    let (binding_keys, mut binding_imports) = method_scope.use_binding_imports();
+    apply_alias_rewrites(&mut binding_imports, &files, &alias_map);
+    resolve_imports(
+        &files,
+        &mut binding_imports,
+        &config,
+        &workspace,
+        &method_scope,
+    );
+    method_scope.use_binding_files = binding_keys
+        .into_iter()
+        .zip(binding_imports.iter().map(|import| import.resolved_file))
+        .collect();
     let call_edges = resolve_call_edges(&files, &functions, &calls, &method_scope);
 
     let snapshot_id = snapshot_id(&files);
@@ -3514,6 +3530,10 @@ struct RustMethodScope {
     /// (`use crate::backend as b;` -> `b` -> `crate::backend`). Items in
     /// inline modules or function bodies are not included.
     use_bindings: HashMap<usize, HashMap<String, String>>,
+    /// (file_id, bound name) -> file the `use_bindings` path resolves
+    /// to, `None` when it names nothing in the scan (an external crate,
+    /// a missing module).
+    use_binding_files: HashMap<(usize, String), Option<usize>>,
 }
 
 /// A call site, keyed the way both the call extractor and the scope walk
@@ -3584,8 +3604,15 @@ impl RustMethodScope {
     ///
     /// Inside `impl Tr for T` only `T` / `Self` count as the own type:
     /// a receiver declared `&dyn Tr` dispatches to whichever impl it
-    /// holds at run time, which a syntactic scan cannot know. Only a
-    /// default method of `trait Tr` treats `Tr` as its own type.
+    /// holds at run time, which a syntactic scan cannot know.
+    ///
+    /// A default method of `trait Tr` treats `Tr` as its own type, so
+    /// `other.m()` with `other: &dyn Tr` (or `&impl Tr`) inside the
+    /// default `m` gets a self-edge to that default body. That is only
+    /// what runs for impls that do not override `m`; for the others the
+    /// call dispatches to their override, which is not linked. This is a
+    /// limitation of the syntactic scan (no dynamic dispatch modelling),
+    /// not a claim that the call always recurses.
     fn is_self_recursive(&self, call_site: &RustCallSite, caller_function: usize) -> bool {
         let Some(owner) = self.owners.get(&caller_function) else {
             return false;
@@ -3653,23 +3680,64 @@ impl RustMethodScope {
         None
     }
 
-    /// Shape a type alias `name` stands for, as seen from `file_id`: the
-    /// alias that file declares, else the only alias of that name in the
-    /// project, provided no `struct` of that name exists to confuse it
-    /// with. Ambiguous names resolve to nothing, so the name is kept as
-    /// written.
+    /// Shape a type alias `name` stands for, as seen from `file_id`:
+    ///
+    /// 1. the alias that file declares;
+    /// 2. if the file imports `name` with a top-level `use`
+    ///    (`use crate::types::Handle;`, `.. as H;`), only the alias the
+    ///    imported file declares under the original name, following
+    ///    re-exports (`pub use`) through that file's own `use`s. An
+    ///    import of something outside the scan (`use ext::Handle;`) or
+    ///    of a file without that alias is not an alias at all, whatever
+    ///    other files declare;
+    /// 3. otherwise (glob imports, paths written in full, preludes) the
+    ///    only alias of that name in the project, provided no `struct`
+    ///    of that name exists to confuse it with.
+    ///
+    /// Ambiguous names resolve to nothing, so the name is kept as written.
     fn alias_shape(&self, file_id: usize, name: &str) -> Option<&RustTypeShape> {
-        let key = (file_id, name.to_string());
-        if let Some(shape) = self.type_aliases.get(&key) {
-            return shape.as_ref();
+        let (mut file_id, mut name) = (file_id, name.to_string());
+        for hop in 0..Self::ALIAS_HOPS {
+            let key = (file_id, name);
+            if let Some(shape) = self.type_aliases.get(&key) {
+                return shape.as_ref();
+            }
+            if self.struct_fields.contains_key(&key) {
+                return None;
+            }
+            if let Some(path) = self
+                .use_bindings
+                .get(&key.0)
+                .and_then(|uses| uses.get(&key.1))
+            {
+                file_id = (*self.use_binding_files.get(&key)?)?;
+                name = path.rsplit("::").next()?.to_string();
+                continue;
+            }
+            // Reached through an import: the imported file must declare it.
+            if hop > 0 || self.struct_files.contains_key(&key.1) {
+                return None;
+            }
+            return match self.alias_files.get(&key.1)?.as_slice() {
+                [only] => self.type_aliases.get(&(*only, key.1))?.as_ref(),
+                _ => None,
+            };
         }
-        if self.struct_fields.contains_key(&key) || self.struct_files.contains_key(name) {
-            return None;
+        None
+    }
+
+    /// One `use` import per top-level binding, keyed by (file_id, bound
+    /// name), for resolving where each binding lands.
+    fn use_binding_imports(&self) -> (Vec<(usize, String)>, Vec<ImportFact>) {
+        let mut keys = Vec::new();
+        let mut imports = Vec::new();
+        for (&file_id, bindings) in &self.use_bindings {
+            for (name, path) in bindings {
+                keys.push((file_id, name.clone()));
+                imports.push(new_import(file_id, path, "use"));
+            }
         }
-        match self.alias_files.get(name)?.as_slice() {
-            [only] => self.type_aliases.get(&(*only, name.to_string()))?.as_ref(),
-            _ => None,
-        }
+        (keys, imports)
     }
 
     /// Whether `candidate` (not the caller) may still be the target of
@@ -3990,8 +4058,11 @@ impl RustScopeWalk<'_> {
 
     /// Names a top-level `use` binds in the file's own module:
     /// `use crate::backend as b;` -> `b`, `use crate::backend;` ->
-    /// `backend`, `use crate::{x::{self as y}};` -> `y` -> `crate::x`.
-    /// Globs and `as _` bind no usable name.
+    /// `backend`, `use crate::x::{self as y, z};` -> `y` -> `crate::x`
+    /// and `z` -> `crate::x::z`. Only one brace group is expanded
+    /// (`expand_brace_targets_with_aliases`), so nested groups such as
+    /// `use crate::{x::{self as y}};` bind nothing here. Globs and
+    /// `as _` bind no usable name either.
     fn collect_use_bindings(&mut self, node: Node<'_>) {
         let Some(argument) = node
             .child_by_field_name("argument")
@@ -7801,6 +7872,15 @@ int run(void) {
     }
 
     /// `(call_id, callee)` of every call edge leaving `caller`, sorted.
+    /// Sorted call ids of `caller`'s edges back to itself.
+    fn fixture_self_edges(report: &ScanReport, caller: usize) -> Vec<usize> {
+        fixture_outgoing(report, caller)
+            .into_iter()
+            .filter(|&(_, callee)| callee == caller)
+            .map(|(call, _)| call)
+            .collect()
+    }
+
     fn fixture_outgoing(report: &ScanReport, caller: usize) -> Vec<(usize, usize)> {
         let mut edges: Vec<(usize, usize)> = report
             .call_edges
@@ -8128,6 +8208,195 @@ int run(void) {
     }
 
     #[test]
+    fn rust_imported_alias_is_only_followed_to_the_file_the_import_names() {
+        // `types::Handle` is the only `Handle` alias in the project and it
+        // is `Box<Node>`: following it makes `self.h.len()` recursion.
+        let types = (
+            "src/types.rs",
+            "use crate::node::Node;\npub type Handle = Box<Node>;\n",
+        );
+        let node = |imports: &str| {
+            format!(
+                "{imports}\npub struct Node {{ h: Handle }}\n\
+                 impl Node {{\n\
+                 \x20   pub fn len(&self) -> usize {{ self.h.len() }}\n\
+                 }}\n"
+            )
+        };
+        let scan = |name: &str, imports: &str, extra: &[(&str, &str)]| {
+            let node = node(imports);
+            let mut files = vec![
+                (
+                    "src/lib.rs",
+                    "mod node;\nmod types;\nmod prelude;\nmod a;\n",
+                ),
+                types,
+                ("src/node.rs", node.as_str()),
+            ];
+            files.extend_from_slice(extra);
+            let report = scan_rust_fixture(name, &files);
+            let len = fixture_function(&report, "src/node.rs", "len");
+            let line = imports.lines().count() + 3;
+            let calls = fixture_call_ids(&report, "src/node.rs", line, "len");
+            assert_eq!(calls.len(), 1, "{name}");
+            (fixture_outgoing(&report, len), calls[0], len)
+        };
+
+        // Positive: the import names the file declaring the alias.
+        let (edges, call, len) = scan(
+            "rust-imported-alias-direct",
+            "use crate::types::Handle;",
+            &[],
+        );
+        assert_eq!(edges, vec![(call, len)]);
+
+        // Positive: a renamed import follows the original name.
+        let (edges, call, len) = scan(
+            "rust-imported-alias-renamed",
+            "use crate::types::Handle as Handle2;\ntype Handle = Handle2;",
+            &[],
+        );
+        assert_eq!(edges, vec![(call, len)]);
+        let (edges, call, len) = scan(
+            "rust-imported-alias-renamed-field",
+            "use crate::types::Handle as H;\ntype Handle = H;",
+            &[],
+        );
+        assert_eq!(edges, vec![(call, len)]);
+
+        // Positive: a `pub use` re-export is followed to the declaring file.
+        let (edges, call, len) = scan(
+            "rust-imported-alias-reexport",
+            "use crate::prelude::Handle;",
+            &[("src/prelude.rs", "pub use crate::types::Handle;\n")],
+        );
+        assert_eq!(edges, vec![(call, len)]);
+
+        // Positive: with two `Handle` aliases in the project (ambiguous
+        // by name), the import picks the right one.
+        let (edges, call, len) = scan(
+            "rust-imported-alias-picks-one",
+            "use crate::types::Handle;",
+            &[("src/a.rs", "pub type Handle = Vec<u8>;\n")],
+        );
+        assert_eq!(edges, vec![(call, len)]);
+
+        // Negative: the import names an external crate. The project's
+        // unrelated `types::Handle` alias must not be used, so this is
+        // not recursion (and `ext::Handle::len` is not in the scan).
+        let (edges, _, _) = scan("rust-imported-alias-external", "use ext::Handle;", &[]);
+        assert_eq!(edges, Vec::new());
+
+        // Negative: brace-imported external name.
+        let (edges, _, _) = scan(
+            "rust-imported-alias-external-brace",
+            "use ext::{Handle, Other};",
+            &[],
+        );
+        assert_eq!(edges, Vec::new());
+
+        // Negative: renamed external import shadowing the alias's name.
+        let (edges, _, _) = scan(
+            "rust-imported-alias-external-renamed",
+            "use ext::Thing as Handle;",
+            &[],
+        );
+        assert_eq!(edges, Vec::new());
+
+        // Negative: the import names a project file that declares a
+        // different `Handle` alias; the other file's alias is not used.
+        let (edges, _, _) = scan(
+            "rust-imported-alias-other-file",
+            "use crate::a::Handle;",
+            &[("src/a.rs", "pub type Handle = Vec<u8>;\n")],
+        );
+        assert_eq!(edges, Vec::new());
+
+        // Negative: the import names a project module that does not
+        // declare `Handle` (nor re-exports it).
+        let (edges, _, _) = scan(
+            "rust-imported-alias-missing-in-file",
+            "use crate::prelude::Handle;",
+            &[("src/prelude.rs", "pub fn unrelated() {}\n")],
+        );
+        assert_eq!(edges, Vec::new());
+
+        // Negative: a module the scan does not contain.
+        let (edges, _, _) = scan(
+            "rust-imported-alias-missing-module",
+            "use crate::missing::Handle;",
+            &[],
+        );
+        assert_eq!(edges, Vec::new());
+
+        // Compatibility: without an explicit import (glob), the only
+        // project alias of that name is still followed, as before.
+        let (edges, call, len) = scan("rust-imported-alias-glob", "use crate::types::*;", &[]);
+        assert_eq!(edges, vec![(call, len)]);
+    }
+
+    #[test]
+    fn rust_use_bindings_cover_single_brace_self_imports_only() {
+        let content = "use crate::x::{self as y, z};\n\
+                       use crate::{p::{self as q}};\n\
+                       use crate::r as _;\n\
+                       use crate::s::*;\n\
+                       mod inner { use crate::t; }\n\
+                       fn f() { use crate::u; }\n";
+        let mut scope = RustMethodScope::default();
+        scope.collect(0, content, &[]);
+        let bindings = scope.use_bindings.get(&0).cloned().unwrap_or_default();
+        let mut bindings: Vec<(String, String)> = bindings.into_iter().collect();
+        bindings.sort();
+        assert_eq!(
+            bindings,
+            vec![
+                ("y".to_string(), "crate::x".to_string()),
+                ("z".to_string(), "crate::x::z".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_trait_dyn_receivers_follow_the_documented_dispatch_limit() {
+        let report = scan_rust_fixture(
+            "rust-trait-dyn-dispatch",
+            &[
+                ("src/lib.rs", "mod shape;\nmod square;\n"),
+                (
+                    "src/shape.rs",
+                    "pub trait Shape {\n\
+                     \x20   fn area(&self, other: &dyn Shape) -> u32 { other.area(other) }\n\
+                     }\n",
+                ),
+                (
+                    "src/square.rs",
+                    "use crate::shape::Shape;\n\
+                     pub struct Square;\n\
+                     impl Shape for Square {\n\
+                     \x20   fn area(&self, other: &dyn Shape) -> u32 { other.area(other) }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let default_area = fixture_function(&report, "src/shape.rs", "area");
+        let square_area = fixture_function(&report, "src/square.rs", "area");
+        let default_call = fixture_call_ids(&report, "src/shape.rs", 2, "area");
+        // Default method: `&dyn Shape` counts as the own type, so the call
+        // gets a self-edge to the default body only; `Square::area`, which
+        // overrides it and is what actually runs for a `Square`, is not
+        // linked (no dynamic dispatch modelling).
+        assert_eq!(
+            fixture_outgoing(&report, default_area),
+            vec![(default_call[0], default_area)]
+        );
+        // Override: `&dyn Shape` is not `Square`, so no self-edge.
+        assert!(!fixture_outgoing(&report, square_area)
+            .iter()
+            .any(|(_, callee)| *callee == square_area));
+    }
+
+    #[test]
     fn rust_super_path_through_a_parent_use_alias() {
         let a = "pub fn go() { super::b::run(); }\n";
         // Positive: `net/mod.rs` renames `crate::backend` to `b`, so the
@@ -8247,19 +8516,19 @@ int run(void) {
             let caller = fixture_function(&split, file, "len");
             let calls = fixture_call_ids(&split, file, 4, "len");
             assert_eq!(calls.len(), 3, "{file}");
-            // Complete outgoing set. The parameter call is the one
-            // recursion edge. The shadowed `String` receivers are
-            // undeclared, so they never recurse, but the name +
-            // visibility heuristic for undeclared receivers still links
-            // them to the visible `Other::len`: a known false positive
-            // (no type inference), pinned so any change is deliberate.
-            assert_eq!(
-                fixture_outgoing(&split, caller),
-                vec![
-                    (calls[0], other_len),
-                    (calls[1], other_len),
-                    (calls[2], caller)
-                ],
+            // The parameter call is the one recursion edge. The shadowed
+            // `String` receivers are undeclared, so they never recurse.
+            // Where else they land is not pinned: the name + visibility
+            // heuristic currently links them to the visible `Other::len`,
+            // a known false positive (no type inference) that a later
+            // improvement may drop. Only edges to the caller and to
+            // `Other::len` (the one other `len`) are allowed.
+            assert_eq!(fixture_self_edges(&split, caller), vec![calls[2]], "{file}");
+            assert!(
+                fixture_outgoing(&split, caller)
+                    .iter()
+                    .all(|&(call, callee)| callee == caller
+                        || (callee == other_len && call != calls[2])),
                 "{file}"
             );
         }
@@ -8296,22 +8565,16 @@ int run(void) {
         let (node, tree) = (lens[0], lens[1]);
         let node_calls = fixture_call_ids(&joined, "src/node.rs", 4, "len");
         let tree_calls = fixture_call_ids(&joined, "src/node.rs", 8, "len");
-        assert_eq!(
-            fixture_outgoing(&joined, node),
-            vec![
-                (node_calls[0], tree),
-                (node_calls[1], tree),
-                (node_calls[2], node)
-            ]
-        );
-        assert_eq!(
-            fixture_outgoing(&joined, tree),
-            vec![
-                (tree_calls[0], node),
-                (tree_calls[1], node),
-                (tree_calls[2], tree)
-            ]
-        );
+        // Self-recursion is exactly the parameter call; the shadowed
+        // receivers may only fall to the other type's `len` (by name, a
+        // false positive that is allowed but not required).
+        assert_eq!(fixture_self_edges(&joined, node), vec![node_calls[2]]);
+        assert_eq!(fixture_self_edges(&joined, tree), vec![tree_calls[2]]);
+        for (caller, other, calls) in [(node, tree, &node_calls), (tree, node, &tree_calls)] {
+            assert!(fixture_outgoing(&joined, caller)
+                .iter()
+                .all(|&(call, callee)| callee == caller || (callee == other && call != calls[2])));
+        }
         // Nothing reaches `Other::len` from the joined file.
         let other_len = fixture_function(&joined, "src/other.rs", "len");
         assert!(!joined
