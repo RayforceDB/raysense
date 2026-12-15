@@ -2112,9 +2112,10 @@ fn collect_tree_sitter_imports(
     }
 }
 
-/// Rust imports: `use` / `mod` declarations plus fully qualified
-/// `crate::...` paths written inline (`crate::b::X`, `crate::b::make()`),
-/// which create a module dependency without any `use` line.
+/// Rust imports: `use` / `mod` declarations plus crate-relative paths
+/// written inline (`crate::b::X`, `super::b::make()`, `self::sub::f()`),
+/// which create a module dependency without any `use` line. They are
+/// resolved exactly like the equivalent `use` line.
 fn extract_tree_sitter_rust_imports(file_id: usize, content: &str) -> Option<Vec<ImportFact>> {
     let mut parser = Parser::new();
     parser
@@ -2146,7 +2147,7 @@ fn collect_rust_path_imports(
         "scoped_identifier" | "scoped_type_identifier" => {
             if let Some(text) = node_text(content, node) {
                 let target: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-                if target.starts_with("crate::") {
+                if rust_inline_path_is_module_dependency(&target) {
                     if seen.insert(target.clone()) {
                         imports.push(new_import(file_id, &target, "path"));
                     }
@@ -2162,6 +2163,23 @@ fn collect_rust_path_imports(
     for child in node.children(&mut cursor) {
         collect_rust_path_imports(file_id, content, child, seen, imports);
     }
+}
+
+/// `crate::b::X` always; `super::b::X` / `self::sub::f` only when a
+/// module segment follows the prefix. A bare `super::helper()` (common
+/// in `mod tests`) names an item of the parent module, not a file.
+fn rust_inline_path_is_module_dependency(target: &str) -> bool {
+    if target.starts_with("crate::") {
+        return true;
+    }
+    if !target.starts_with("super::") && !target.starts_with("self::") {
+        return false;
+    }
+    let rest = target
+        .split("::")
+        .skip_while(|segment| *segment == "super" || *segment == "self")
+        .count();
+    rest >= 2
 }
 
 fn rust_use_target(content: &str, node: Node<'_>) -> Option<String> {
@@ -3325,21 +3343,72 @@ fn resolve_imports(
     }
 }
 
-/// Rust-only hints for resolving method calls (`recv.name(..)`) whose
-/// receiver type is unknown.
+/// Rust-only hints for resolving method calls (`recv.name(..)`).
+///
+/// raysense does not infer types. Everything here is a syntactic
+/// heuristic over *declared* names: the `impl` / `trait` a method lives
+/// in, the type names a file writes, struct field declarations, and
+/// parameter / `for`-loop bindings. When those say nothing, a method
+/// call stays unlinked rather than being guessed.
 #[derive(Debug, Default)]
 struct RustMethodScope {
-    /// function_id -> names that own the method: the `impl` target type
-    /// and trait (`impl Tr for T` -> [T, Tr]), or the enclosing trait.
-    owners: HashMap<usize, Vec<String>>,
+    /// function_id -> the `impl` / `trait` that owns the method.
+    owners: HashMap<usize, RustMethodOwner>,
     /// file_id -> type-like names (type identifiers and capitalised
-    /// identifiers) the file mentions anywhere.
+    /// identifiers) the file writes outside attributes.
     mentions: HashMap<usize, HashSet<String>>,
+    /// Traits declared by a `trait` item in the scanned sources. Foreign
+    /// traits (`Clone`, `Iterator`, `Display`, ...) never make a method
+    /// visible on their own: every file derives or names them.
+    project_traits: HashSet<String>,
+    /// struct name -> field name (`left`, `0`) -> declared type shape.
+    struct_fields: HashMap<String, HashMap<String, RustTypeShape>>,
+    /// (file_id, line, method) -> receivers of calls to a method with
+    /// the same name as the enclosing method (`self.left.depth()` inside
+    /// `fn depth`). Only these calls can be self-recursive.
+    same_name_receivers: HashMap<(usize, usize, String), Vec<RustReceiver>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RustMethodOwner {
+    /// `impl T` / `impl Tr for T` -> `T` (absent for blanket impls).
+    ty: Option<String>,
+    /// `impl Tr for T` or a default method in `trait Tr` -> `Tr`.
+    tr: Option<String>,
+}
+
+impl RustMethodOwner {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.ty.iter().chain(self.tr.iter()).map(String::as_str)
+    }
+}
+
+/// Head type names recovered from a declared type, after looking
+/// through references and `Box` / `Rc` / `Arc`.
+#[derive(Debug, Clone, Default)]
+struct RustTypeShape {
+    /// `Box<Node>` -> `Node`, `&mut Vec<u8>` -> `Vec`.
+    direct: Option<String>,
+    /// Element of a standard container: `Vec<Node>`, `[Node]`,
+    /// `Option<Box<Node>>` -> `Node`.
+    element: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum RustReceiver {
+    /// `self.<field>` (`element`: bound by `for x in &self.<field>`).
+    SelfField { field: String, element: bool },
+    /// A parameter, or a `for` binding over a parameter, whose declared
+    /// type head is known.
+    Declared(String),
+    /// Anything else (locals, closure params, call chains).
+    Unknown,
 }
 
 impl RustMethodScope {
     /// A method is reachable from `caller_file` when it lives in that
-    /// file, or when the file names the method's owning type or trait.
+    /// file, or when the file names the method's owning type, or a
+    /// trait declared in the project that the method implements.
     fn is_visible(&self, functions: &[FunctionFact], caller_file: usize, candidate: usize) -> bool {
         let Some(function) = functions.get(candidate) else {
             return false;
@@ -3347,12 +3416,52 @@ impl RustMethodScope {
         if function.file_id == caller_file {
             return true;
         }
-        let (Some(owners), Some(mentions)) =
+        let (Some(owner), Some(mentions)) =
             (self.owners.get(&candidate), self.mentions.get(&caller_file))
         else {
             return false;
         };
-        owners.iter().any(|owner| mentions.contains(owner))
+        owner.ty.as_ref().is_some_and(|ty| mentions.contains(ty))
+            || owner
+                .tr
+                .as_ref()
+                .is_some_and(|tr| self.project_traits.contains(tr) && mentions.contains(tr))
+    }
+
+    /// `recv.m()` inside method `m` is kept as recursion only when the
+    /// receiver's *declared* type is the method's own type: a field
+    /// declared `Box<Node>` / `Vec<Node>` in `struct Node`, or a
+    /// parameter `n: &Node`. `self.0.push(v)` in `struct Stack(Vec<u8>)`
+    /// is delegation to `Vec::push` and is dropped, and so is any
+    /// receiver whose type is not declared nearby.
+    fn is_self_recursive(&self, call: &CallFact, caller_function: usize) -> bool {
+        let Some(owner) = self.owners.get(&caller_function) else {
+            return false;
+        };
+        let Some(receivers) =
+            self.same_name_receivers
+                .get(&(call.file_id, call.line, call.target.clone()))
+        else {
+            return false;
+        };
+        let is_own = |name: &str| name == "Self" || owner.names().any(|own| own == name);
+        receivers.iter().any(|receiver| match receiver {
+            RustReceiver::SelfField { field, element } => owner
+                .ty
+                .as_ref()
+                .and_then(|ty| self.struct_fields.get(ty))
+                .and_then(|fields| fields.get(field))
+                .and_then(|shape| {
+                    if *element {
+                        shape.element.as_deref()
+                    } else {
+                        shape.direct.as_deref()
+                    }
+                })
+                .is_some_and(is_own),
+            RustReceiver::Declared(name) => is_own(name),
+            RustReceiver::Unknown => false,
+        })
     }
 
     fn collect(&mut self, file_id: usize, content: &str, functions: &[FunctionFact]) {
@@ -3366,79 +3475,394 @@ impl RustMethodScope {
         let Some(tree) = parser.parse(content, None) else {
             return;
         };
-        let mut owners_by_line: HashMap<usize, Vec<String>> = HashMap::new();
-        let mentions = self.mentions.entry(file_id).or_default();
-        collect_rust_method_scope(
+        let mut owners_by_line: HashMap<usize, RustMethodOwner> = HashMap::new();
+        let mut walk = RustScopeWalk {
+            file_id,
             content,
-            tree.root_node(),
-            &[],
-            &mut owners_by_line,
-            mentions,
-        );
+            owners_by_line: &mut owners_by_line,
+            scope: self,
+        };
+        walk.visit(tree.root_node(), None, None);
         for function in functions {
-            if let Some(owners) = owners_by_line.get(&function.start_line) {
-                self.owners.insert(function.function_id, owners.clone());
+            if let Some(owner) = owners_by_line.get(&function.start_line) {
+                self.owners.insert(function.function_id, owner.clone());
             }
         }
     }
 }
 
-fn collect_rust_method_scope(
-    content: &str,
-    node: Node<'_>,
-    owners: &[String],
-    owners_by_line: &mut HashMap<usize, Vec<String>>,
-    mentions: &mut HashSet<String>,
-) {
-    let mut nested_owners = None;
-    match node.kind() {
-        "impl_item" => {
-            let generic_params = rust_impl_generic_param_names(content, node);
-            let mut names = Vec::new();
-            if let Some(name) = node
-                .child_by_field_name("type")
-                .and_then(|ty| rust_impl_target_name(content, ty))
-                .filter(|name| !generic_params.contains(name))
-            {
-                names.push(name);
+struct RustScopeWalk<'a> {
+    file_id: usize,
+    content: &'a str,
+    owners_by_line: &'a mut HashMap<usize, RustMethodOwner>,
+    scope: &'a mut RustMethodScope,
+}
+
+impl RustScopeWalk<'_> {
+    /// `owner`: the impl/trait the walk is inside. `method`: the
+    /// enclosing method node, when it has an owner.
+    fn visit<'t>(
+        &mut self,
+        node: Node<'t>,
+        owner: Option<&RustMethodOwner>,
+        method: Option<Node<'t>>,
+    ) {
+        let content = self.content;
+        let mut nested_owner: Option<Option<RustMethodOwner>> = None;
+        let mut nested_method = method;
+        match node.kind() {
+            // `#[derive(Clone, Debug)]` names no type the file uses.
+            "attribute_item" | "inner_attribute_item" => return,
+            "impl_item" => {
+                let generic_params = rust_impl_generic_param_names(content, node);
+                nested_owner = Some(Some(RustMethodOwner {
+                    ty: node
+                        .child_by_field_name("type")
+                        .and_then(|ty| rust_impl_target_name(content, ty))
+                        .filter(|name| !generic_params.contains(name)),
+                    tr: node
+                        .child_by_field_name("trait")
+                        .and_then(|tr| rust_impl_target_name(content, tr)),
+                }));
             }
-            if let Some(name) = node
-                .child_by_field_name("trait")
-                .and_then(|tr| rust_impl_target_name(content, tr))
-            {
-                names.push(name);
+            "trait_item" => {
+                let name = node
+                    .child_by_field_name("name")
+                    .and_then(|name| node_text(content, name));
+                if let Some(name) = &name {
+                    self.scope.project_traits.insert(name.clone());
+                }
+                nested_owner = Some(Some(RustMethodOwner { ty: None, tr: name }));
             }
-            nested_owners = Some(names);
-        }
-        "trait_item" => {
-            nested_owners = Some(
-                node.child_by_field_name("name")
-                    .and_then(|name| node_text(content, name))
-                    .into_iter()
-                    .collect(),
-            );
-        }
-        "function_item" if !owners.is_empty() => {
-            owners_by_line.insert(node.start_position().row + 1, owners.to_vec());
-            // Items nested in a method body are not methods of the owner.
-            nested_owners = Some(Vec::new());
-        }
-        "function_item" => nested_owners = Some(Vec::new()),
-        "type_identifier" | "identifier" => {
-            if let Some(text) = node_text(content, node) {
-                if text.starts_with(|ch: char| ch.is_ascii_uppercase()) {
-                    mentions.insert(text);
+            "struct_item" => self.collect_struct_fields(node),
+            "function_item" => {
+                if let Some(owner) = owner {
+                    self.owners_by_line
+                        .insert(node.start_position().row + 1, owner.clone());
+                    nested_method = Some(node);
+                } else {
+                    nested_method = None;
+                }
+                // Items nested in a method body are not methods of the owner.
+                nested_owner = Some(None);
+            }
+            "call_expression" => {
+                if let Some(method) = method {
+                    self.collect_same_name_receiver(node, method);
                 }
             }
+            "type_identifier" | "identifier" => {
+                if let Some(text) = node_text(content, node) {
+                    if text.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+                        self.scope
+                            .mentions
+                            .entry(self.file_id)
+                            .or_default()
+                            .insert(text);
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
+
+        let owner = match &nested_owner {
+            Some(nested) => nested.as_ref(),
+            None => owner,
+        };
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.visit(child, owner, nested_method);
+        }
     }
 
-    let owners = nested_owners.as_deref().unwrap_or(owners);
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_rust_method_scope(content, child, owners, owners_by_line, mentions);
+    fn collect_struct_fields(&mut self, node: Node<'_>) {
+        let content = self.content;
+        let Some(name) = node
+            .child_by_field_name("name")
+            .and_then(|name| node_text(content, name))
+        else {
+            return;
+        };
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        let mut fields = HashMap::new();
+        let mut cursor = body.walk();
+        match body.kind() {
+            "field_declaration_list" => {
+                for field in body.named_children(&mut cursor) {
+                    if field.kind() != "field_declaration" {
+                        continue;
+                    }
+                    let (Some(field_name), Some(ty)) = (
+                        field
+                            .child_by_field_name("name")
+                            .and_then(|name| node_text(content, name)),
+                        field.child_by_field_name("type"),
+                    ) else {
+                        continue;
+                    };
+                    fields.insert(field_name, rust_type_shape(content, ty, &name));
+                }
+            }
+            "ordered_field_declaration_list" => {
+                for (index, ty) in body.children_by_field_name("type", &mut cursor).enumerate() {
+                    fields.insert(index.to_string(), rust_type_shape(content, ty, &name));
+                }
+            }
+            _ => {}
+        }
+        self.scope
+            .struct_fields
+            .entry(name)
+            .or_default()
+            .extend(fields);
     }
+
+    /// Record the receiver of `recv.m(..)` when the enclosing method is
+    /// also called `m`, the only shape that can be self-recursion.
+    fn collect_same_name_receiver(&mut self, call: Node<'_>, method: Node<'_>) {
+        let content = self.content;
+        let Some(mut function) = call.child_by_field_name("function") else {
+            return;
+        };
+        if function.kind() == "generic_function" {
+            let Some(inner) = function.child_by_field_name("function") else {
+                return;
+            };
+            function = inner;
+        }
+        if function.kind() != "field_expression" {
+            return;
+        }
+        let (Some(name), Some(receiver)) = (
+            function
+                .child_by_field_name("field")
+                .and_then(|field| node_text(content, field)),
+            function.child_by_field_name("value"),
+        ) else {
+            return;
+        };
+        if method
+            .child_by_field_name("name")
+            .and_then(|name| node_text(content, name))
+            .as_deref()
+            != Some(name.as_str())
+        {
+            return;
+        }
+        if node_text(content, receiver).as_deref() == Some("self") {
+            return;
+        }
+        let hint = rust_receiver_hint(content, receiver, call, method);
+        self.scope
+            .same_name_receivers
+            .entry((self.file_id, call.start_position().row + 1, name))
+            .or_default()
+            .push(hint);
+    }
+}
+
+fn rust_receiver_hint(
+    content: &str,
+    receiver: Node<'_>,
+    call: Node<'_>,
+    method: Node<'_>,
+) -> RustReceiver {
+    match receiver.kind() {
+        "field_expression" => rust_self_field(content, receiver)
+            .map(|field| RustReceiver::SelfField {
+                field,
+                element: false,
+            })
+            .unwrap_or(RustReceiver::Unknown),
+        "identifier" => {
+            let Some(name) = node_text(content, receiver) else {
+                return RustReceiver::Unknown;
+            };
+            if let Some(iterable) = rust_for_binding(content, &name, call, method) {
+                return rust_iterable_hint(content, iterable, method);
+            }
+            rust_param_type(content, &name, method)
+                .and_then(|ty| rust_type_shape(content, ty, "Self").direct)
+                .map(RustReceiver::Declared)
+                .unwrap_or(RustReceiver::Unknown)
+        }
+        _ => RustReceiver::Unknown,
+    }
+}
+
+/// `for x in &self.f` / `for x in self.f.iter()` -> element of `f`;
+/// `for x in p` / `p.iter()` for a parameter `p` -> element of its type.
+fn rust_iterable_hint(content: &str, iterable: Node<'_>, method: Node<'_>) -> RustReceiver {
+    let mut expr = iterable;
+    loop {
+        match expr.kind() {
+            "reference_expression" | "parenthesized_expression" => {
+                let Some(inner) = expr
+                    .child_by_field_name("value")
+                    .or_else(|| expr.named_child(0))
+                else {
+                    return RustReceiver::Unknown;
+                };
+                expr = inner;
+            }
+            "call_expression" => {
+                let Some(function) = expr
+                    .child_by_field_name("function")
+                    .filter(|function| function.kind() == "field_expression")
+                else {
+                    return RustReceiver::Unknown;
+                };
+                let is_iter = function
+                    .child_by_field_name("field")
+                    .and_then(|field| node_text(content, field))
+                    .is_some_and(|field| {
+                        matches!(field.as_str(), "iter" | "iter_mut" | "into_iter")
+                    });
+                let Some(value) = function.child_by_field_name("value").filter(|_| is_iter) else {
+                    return RustReceiver::Unknown;
+                };
+                expr = value;
+            }
+            _ => break,
+        }
+    }
+    match expr.kind() {
+        "field_expression" => rust_self_field(content, expr)
+            .map(|field| RustReceiver::SelfField {
+                field,
+                element: true,
+            })
+            .unwrap_or(RustReceiver::Unknown),
+        "identifier" => node_text(content, expr)
+            .and_then(|name| rust_param_type(content, &name, method))
+            .and_then(|ty| rust_type_shape(content, ty, "Self").element)
+            .map(RustReceiver::Declared)
+            .unwrap_or(RustReceiver::Unknown),
+        _ => RustReceiver::Unknown,
+    }
+}
+
+/// `self.left` -> `left`, `self.0` -> `0`; anything deeper is unknown.
+fn rust_self_field(content: &str, node: Node<'_>) -> Option<String> {
+    let value = node.child_by_field_name("value")?;
+    if node_text(content, value)? != "self" {
+        return None;
+    }
+    node_text(content, node.child_by_field_name("field")?)
+}
+
+/// Iterable of the innermost `for <name> in <iterable>` between `call`
+/// and `method` that binds `name` directly (`x` or `&x`).
+fn rust_for_binding<'t>(
+    content: &str,
+    name: &str,
+    call: Node<'t>,
+    method: Node<'t>,
+) -> Option<Node<'t>> {
+    let mut current = call.parent();
+    while let Some(node) = current {
+        if node.id() == method.id() {
+            return None;
+        }
+        if node.kind() == "for_expression" {
+            let binds = node.child_by_field_name("pattern").is_some_and(|pattern| {
+                let pattern = if pattern.kind() == "reference_pattern" {
+                    pattern.named_child(0).unwrap_or(pattern)
+                } else {
+                    pattern
+                };
+                pattern.kind() == "identifier"
+                    && node_text(content, pattern).as_deref() == Some(name)
+            });
+            if binds {
+                return node.child_by_field_name("value");
+            }
+        }
+        current = node.parent();
+    }
+    None
+}
+
+/// Declared type of parameter `name` of `method`.
+fn rust_param_type<'t>(content: &str, name: &str, method: Node<'t>) -> Option<Node<'t>> {
+    let params = method.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    let found = params.named_children(&mut cursor).find(|param| {
+        param.kind() == "parameter"
+            && param
+                .child_by_field_name("pattern")
+                .and_then(|pattern| node_text(content, pattern))
+                .is_some_and(|pattern| pattern.trim_start_matches("mut ").trim() == name)
+    });
+    found.and_then(|param| param.child_by_field_name("type"))
+}
+
+/// Shape of a declared type. `self_name` replaces `Self`.
+fn rust_type_shape(content: &str, node: Node<'_>, self_name: &str) -> RustTypeShape {
+    RustTypeShape {
+        direct: rust_type_head(content, node).map(|head| rust_self_alias(head, self_name)),
+        element: rust_element_head(content, node).map(|head| rust_self_alias(head, self_name)),
+    }
+}
+
+fn rust_self_alias(head: String, self_name: &str) -> String {
+    if head == "Self" {
+        self_name.to_string()
+    } else {
+        head
+    }
+}
+
+/// Head name of a type, looking through `&`, `Box`, `Rc`, `Arc`, and
+/// `dyn Tr` / `impl Tr`.
+fn rust_type_head(content: &str, node: Node<'_>) -> Option<String> {
+    match node.kind() {
+        "reference_type" => rust_type_head(content, node.child_by_field_name("type")?),
+        "dynamic_type" | "abstract_type" => {
+            rust_type_head(content, node.child_by_field_name("trait")?)
+        }
+        "generic_type" => {
+            let head = rust_impl_target_name(content, node)?;
+            if matches!(head.as_str(), "Box" | "Rc" | "Arc") {
+                rust_type_head(content, rust_first_type_argument(node)?)
+            } else {
+                Some(head)
+            }
+        }
+        "type_identifier" | "scoped_type_identifier" => rust_impl_target_name(content, node),
+        _ => None,
+    }
+}
+
+/// Element type head of a standard container (`Vec<T>`, `[T]`,
+/// `Option<T>`, ...), looking through `&` and `Box`.
+fn rust_element_head(content: &str, node: Node<'_>) -> Option<String> {
+    match node.kind() {
+        "reference_type" => rust_element_head(content, node.child_by_field_name("type")?),
+        "array_type" => rust_type_head(content, node.child_by_field_name("element")?),
+        "generic_type" => {
+            let head = rust_impl_target_name(content, node)?;
+            let argument = rust_first_type_argument(node)?;
+            match head.as_str() {
+                "Box" | "Rc" | "Arc" => rust_element_head(content, argument),
+                "Vec" | "VecDeque" | "LinkedList" | "Option" | "HashSet" | "BTreeSet"
+                | "BinaryHeap" => rust_type_head(content, argument),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rust_first_type_argument(node: Node<'_>) -> Option<Node<'_>> {
+    let arguments = node.child_by_field_name("type_arguments")?;
+    let mut cursor = arguments.walk();
+    let first = arguments
+        .named_children(&mut cursor)
+        .find(|argument| argument.kind() != "lifetime");
+    first
 }
 
 fn resolve_call_edges(
@@ -3465,14 +3889,19 @@ fn resolve_call_edges(
         };
         let scoped;
         let callees = if call.method_receiver {
-            // The receiver's type is unknown (`v.push(1)` may well be
+            // The receiver's type is not inferred (`v.push(1)` may well be
             // `Vec::push`), so only trust methods the caller's file can
-            // plausibly reach, and never the caller itself (`self.0.push(v)`
-            // inside `fn push` delegates to the inner value).
+            // plausibly reach. The caller itself is kept only when the
+            // receiver is declared as the method's own type
+            // (`self.left.depth()` with `left: Box<Node>`), not for
+            // delegation such as `self.0.push(v)` inside `fn push`.
             scoped = callees
                 .iter()
                 .copied()
-                .filter(|candidate| *candidate != caller_function)
+                .filter(|candidate| {
+                    *candidate != caller_function
+                        || method_scope.is_self_recursive(call, caller_function)
+                })
                 .filter(|candidate| method_scope.is_visible(functions, call.file_id, *candidate))
                 .collect::<Vec<_>>();
             &scoped
@@ -6160,6 +6589,220 @@ int run(void) {
             .map(|edge| edge.caller_function)
             .collect();
         assert_eq!(callers, vec![feed.function_id]);
+    }
+
+    /// Scan a throwaway Rust crate made of `(relative path, source)` pairs.
+    fn scan_rust_fixture(name: &str, files: &[(&str, &str)]) -> ScanReport {
+        let dir = temp_scan_root(name);
+        for (path, source) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let report = scan_path(&dir).expect("scan succeeds");
+        let _ = std::fs::remove_dir_all(&dir);
+        report
+    }
+
+    /// `function_id` of `name` defined in the file whose path ends with `file`.
+    fn fixture_function(report: &ScanReport, file: &str, name: &str) -> usize {
+        report
+            .functions
+            .iter()
+            .find(|function| {
+                function.name == name
+                    && report.files[function.file_id]
+                        .path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .ends_with(file)
+            })
+            .unwrap_or_else(|| panic!("{file}::{name} extracted"))
+            .function_id
+    }
+
+    fn fixture_has_edge(report: &ScanReport, caller: usize, callee: usize) -> bool {
+        report
+            .call_edges
+            .iter()
+            .any(|edge| edge.caller_function == caller && edge.callee_function == callee)
+    }
+
+    #[test]
+    fn rust_inline_super_and_self_paths_count_as_imports() {
+        let content = "use super::a::Y;\n\
+                       pub fn make() -> super::b::X { super::b::X }\n\
+                       pub fn up() { super::super::m::go(); self::sub::f(); }\n\
+                       pub fn local() { super::helper(); self::f(); Self::new(); }\n\
+                       pub fn ext() { std::mem::drop(1); other_crate::m::f(); super::a::Y; }\n";
+        let imports = extract_imports(0, Language::Rust, content);
+        let targets: Vec<(&str, &str)> = imports
+            .iter()
+            .map(|import| (import.target.as_str(), import.kind.as_str()))
+            .collect();
+        // Bare `super::helper()` / `self::f()` name items of a module, not
+        // a module file; `Self::`, `std::` and other crates are not local
+        // module paths; `super::a::Y` is already counted by its `use`.
+        assert_eq!(
+            targets,
+            vec![
+                ("super::a::Y", "use"),
+                ("super::b::X", "path"),
+                ("super::super::m::go", "path"),
+                ("self::sub::f", "path"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_inline_super_path_closes_module_cycle() {
+        let report = scan_rust_fixture(
+            "rust-super-path-cycle",
+            &[
+                ("src/lib.rs", "mod a;\nmod b;\n"),
+                (
+                    "src/a.rs",
+                    "pub struct Y;\npub fn make() -> super::b::X { super::b::X }\n",
+                ),
+                (
+                    "src/b.rs",
+                    "use super::a::Y;\npub struct X;\npub fn take(_y: Y) {}\n",
+                ),
+            ],
+        );
+        assert_eq!(report.graph.cycle_count, 2);
+
+        // Negative: the same crate without the inline path has no cycle.
+        let acyclic = scan_rust_fixture(
+            "rust-super-path-acyclic",
+            &[
+                ("src/lib.rs", "mod a;\nmod b;\n"),
+                ("src/a.rs", "pub struct Y;\npub fn make() {}\n"),
+                (
+                    "src/b.rs",
+                    "use super::a::Y;\npub struct X;\npub fn take(_y: Y) {}\n",
+                ),
+            ],
+        );
+        assert_eq!(acyclic.graph.cycle_count, 0);
+    }
+
+    #[test]
+    fn rust_method_recursion_through_declared_receivers_is_kept() {
+        let report = scan_rust_fixture(
+            "rust-method-recursion",
+            &[
+                ("src/lib.rs", "mod node;\n"),
+                (
+                    "src/node.rs",
+                    "pub struct Node {\n\
+                     \x20   next: Box<Node>,\n\
+                     \x20   children: Vec<Node>,\n\
+                     \x20   label: String,\n\
+                     }\n\
+                     pub struct Stack(Vec<u8>);\n\
+                     impl Node {\n\
+                     \x20   fn depth(&self) -> usize { 1 + self.next.depth() }\n\
+                     \x20   fn walk(&self) { for c in &self.children { c.walk(); } }\n\
+                     \x20   fn size(&self, other: &Node) -> usize { other.size(other) }\n\
+                     \x20   fn len(&self) -> usize { self.label.len() }\n\
+                     \x20   fn clear(&mut self) { self.children.clear(); }\n\
+                     \x20   fn total(&self) -> usize { self.children.iter().map(|c| c.total()).sum() }\n\
+                     }\n\
+                     impl Stack {\n\
+                     \x20   fn push(&mut self, v: u8) { self.0.push(v); }\n\
+                     }\n",
+                ),
+            ],
+        );
+        let recursive = |name: &str| {
+            let id = fixture_function(&report, "src/node.rs", name);
+            fixture_has_edge(&report, id, id)
+        };
+
+        // Positive: the receiver is declared as the method's own type.
+        assert!(recursive("depth"), "self.next: Box<Node>");
+        assert!(recursive("walk"), "for c in &self.children: Vec<Node>");
+        assert!(recursive("size"), "parameter other: &Node");
+        // Negative: delegation to a field of another type.
+        assert!(!recursive("len"), "self.label: String -> String::len");
+        assert!(
+            !recursive("clear"),
+            "self.children: Vec<Node> -> Vec::clear"
+        );
+        assert!(!recursive("push"), "self.0: Vec<u8> -> Vec::push");
+        // Heuristic limit, not a claim about the code: the closure
+        // parameter `c` has no declared type and raysense does not infer
+        // one, so this real recursion stays unlinked.
+        assert!(!recursive("total"), "closure receivers are not typed");
+    }
+
+    #[test]
+    fn rust_foreign_trait_impls_do_not_capture_derived_method_calls() {
+        let report = scan_rust_fixture(
+            "rust-foreign-trait-calls",
+            &[
+                (
+                    "src/lib.rs",
+                    "mod foo;\nmod bar;\nmod uses_foo;\nmod shape;\nmod sq;\nmod total;\nmod other;\n",
+                ),
+                (
+                    "src/foo.rs",
+                    "pub struct Foo(u8);\nimpl Clone for Foo {\n    \
+                     fn clone(&self) -> Self { Foo(self.0) }\n}\n",
+                ),
+                // Derives `Clone` and calls `Vec::clone`: not `Foo::clone`.
+                (
+                    "src/bar.rs",
+                    "#[derive(Clone, Debug)]\npub struct Bar;\n\
+                     pub fn dup(v: &Vec<u8>) -> Vec<u8> { v.clone() }\n",
+                ),
+                // Names `Foo`, so its `.clone()` is attributed to `Foo::clone`.
+                (
+                    "src/uses_foo.rs",
+                    "use crate::foo::Foo;\npub fn copy(f: &Foo) -> Foo { f.clone() }\n",
+                ),
+                ("src/shape.rs", "pub trait Shape {\n    fn area(&self) -> u32;\n}\n"),
+                (
+                    "src/sq.rs",
+                    "pub struct Sq(u32);\nimpl crate::shape::Shape for Sq {\n    \
+                     fn area(&self) -> u32 { self.0 }\n}\n",
+                ),
+                // Names the project trait `Shape`: the call may dispatch to `Sq::area`.
+                (
+                    "src/total.rs",
+                    "use crate::shape::Shape;\npub fn total(s: &dyn Shape) -> u32 { s.area() }\n",
+                ),
+                // Names neither `Sq` nor `Shape`.
+                (
+                    "src/other.rs",
+                    "pub struct Thing;\npub fn other(x: &Thing) -> u32 { x.area() }\n",
+                ),
+            ],
+        );
+        let foo_clone = fixture_function(&report, "src/foo.rs", "clone");
+        let sq_area = fixture_function(&report, "src/sq.rs", "area");
+
+        assert!(!fixture_has_edge(
+            &report,
+            fixture_function(&report, "src/bar.rs", "dup"),
+            foo_clone
+        ));
+        assert!(fixture_has_edge(
+            &report,
+            fixture_function(&report, "src/uses_foo.rs", "copy"),
+            foo_clone
+        ));
+        assert!(fixture_has_edge(
+            &report,
+            fixture_function(&report, "src/total.rs", "total"),
+            sq_area
+        ));
+        assert!(!fixture_has_edge(
+            &report,
+            fixture_function(&report, "src/other.rs", "other"),
+            sq_area
+        ));
     }
 
     /// Run a full scan against a single in-memory `.rfl` file so the test
