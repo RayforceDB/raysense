@@ -2109,28 +2109,116 @@ pub(crate) fn is_concrete_type_line(line: &str, language: &str) -> bool {
     }
 }
 
+/// Strongly connected components of the file import graph that contain a
+/// cycle, i.e. two or more files (self-imports are already dropped by
+/// `file_adjacency`).
+///
+/// Each inner vector is one SCC with its member paths sorted. Components are
+/// ordered by descending size, then lexicographically by member paths, and
+/// capped at 20, so the output does not depend on `HashMap` iteration order.
 fn cycle_components(
     report: &ScanReport,
     adjacency: &HashMap<usize, Vec<usize>>,
 ) -> Vec<Vec<String>> {
-    let mut cycles = Vec::new();
-    for file in &report.files {
-        let mut stack = adjacency.get(&file.file_id).cloned().unwrap_or_default();
-        let mut seen = HashSet::new();
-        while let Some(next) = stack.pop() {
-            if next == file.file_id {
-                cycles.push(vec![file.path.to_string_lossy().into_owned()]);
-                break;
-            }
-            if seen.insert(next) {
-                if let Some(children) = adjacency.get(&next) {
-                    stack.extend(children);
+    let path_by_id: HashMap<usize, String> = report
+        .files
+        .iter()
+        .map(|file| (file.file_id, file.path.to_string_lossy().into_owned()))
+        .collect();
+    let mut cycles: Vec<Vec<String>> = strongly_connected_components(report, adjacency)
+        .into_iter()
+        .filter(|component| component.len() > 1)
+        .map(|component| {
+            let mut paths: Vec<String> = component
+                .into_iter()
+                .filter_map(|id| path_by_id.get(&id).cloned())
+                .collect();
+            paths.sort();
+            paths
+        })
+        .collect();
+    cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    cycles.truncate(20);
+    cycles
+}
+
+/// Iterative Tarjan SCC over the file graph. Roots are visited in report
+/// order and successor lists are sorted and deduplicated. Every file appears
+/// in exactly one returned component (singletons included); edges to file
+/// ids not present in `report.files` are still traversed.
+fn strongly_connected_components(
+    report: &ScanReport,
+    adjacency: &HashMap<usize, Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let successors: HashMap<usize, Vec<usize>> = adjacency
+        .iter()
+        .map(|(from, targets)| {
+            let mut targets = targets.clone();
+            targets.sort_unstable();
+            targets.dedup();
+            (*from, targets)
+        })
+        .collect();
+    let empty: Vec<usize> = Vec::new();
+    let mut index_of: HashMap<usize, usize> = HashMap::new();
+    let mut lowlink: HashMap<usize, usize> = HashMap::new();
+    let mut on_stack: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut next_index = 0usize;
+
+    for root in report.files.iter().map(|file| file.file_id) {
+        if index_of.contains_key(&root) {
+            continue;
+        }
+        // Explicit DFS frames: (node, index of the next successor to visit).
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        index_of.insert(root, next_index);
+        lowlink.insert(root, next_index);
+        next_index += 1;
+        stack.push(root);
+        on_stack.insert(root);
+
+        while let Some(frame) = work.last_mut() {
+            let node = frame.0;
+            let targets = successors.get(&node).unwrap_or(&empty);
+            if let Some(&next) = targets.get(frame.1) {
+                frame.1 += 1;
+                if let Some(&next_idx) = index_of.get(&next) {
+                    if on_stack.contains(&next) {
+                        let low = lowlink[&node].min(next_idx);
+                        lowlink.insert(node, low);
+                    }
+                } else {
+                    index_of.insert(next, next_index);
+                    lowlink.insert(next, next_index);
+                    next_index += 1;
+                    stack.push(next);
+                    on_stack.insert(next);
+                    work.push((next, 0));
                 }
+                continue;
+            }
+            work.pop();
+            let node_low = lowlink[&node];
+            if let Some(&(parent, _)) = work.last() {
+                let low = lowlink[&parent].min(node_low);
+                lowlink.insert(parent, low);
+            }
+            if node_low == index_of[&node] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack.remove(&member);
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
             }
         }
     }
-    cycles.truncate(20);
-    cycles
+    components
 }
 
 fn distribution_entropy(counts: &[usize]) -> (f64, f64) {
@@ -5768,6 +5856,109 @@ order = 2
                 .count(),
             2
         );
+    }
+
+    fn cycle_report(paths: &[&str], edges: &[(usize, usize)]) -> ScanReport {
+        let files: Vec<FileFact> = paths
+            .iter()
+            .enumerate()
+            .map(|(id, path)| file(id, path))
+            .collect();
+        let imports: Vec<ImportFact> = edges
+            .iter()
+            .enumerate()
+            .map(|(id, (from, to))| import(id, *from, Some(*to), ImportResolution::Local))
+            .collect();
+        let graph = compute_graph_metrics(&files, &imports);
+        ScanReport {
+            snapshot: SnapshotFact {
+                snapshot_id: "cycles".to_string(),
+                root: PathBuf::from("."),
+                file_count: files.len(),
+                function_count: 0,
+                import_count: imports.len(),
+                call_count: 0,
+            },
+            files,
+            functions: Vec::new(),
+            entry_points: Vec::new(),
+            imports,
+            calls: Vec::new(),
+            call_edges: Vec::new(),
+            types: Vec::new(),
+            trait_impls: Vec::new(),
+            graph,
+        }
+    }
+
+    #[test]
+    fn cycle_components_groups_files_into_strongly_connected_components() {
+        // Cycle A: a <-> b. Cycle B: c -> d -> e -> c. One-way edge b -> c
+        // links them without merging. f and g are acyclic callers of the
+        // cycles, h imports itself only, i is isolated. Duplicate edge a -> b.
+        let paths = [
+            "a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs", "h.rs", "i.rs",
+        ];
+        let edges = [
+            (0, 1),
+            (0, 1),
+            (1, 0),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (4, 2),
+            (5, 0),
+            (6, 5),
+            (6, 3),
+            (7, 7),
+        ];
+        let report = cycle_report(&paths, &edges);
+        let adjacency = file_adjacency(&report);
+
+        let expected = vec![
+            vec!["c.rs".to_string(), "d.rs".to_string(), "e.rs".to_string()],
+            vec!["a.rs".to_string(), "b.rs".to_string()],
+        ];
+        assert_eq!(cycle_components(&report, &adjacency), expected);
+        assert_eq!(report.graph.cycle_count, 5);
+
+        // Deterministic regardless of file/edge insertion order.
+        let mut reversed_edges = edges.to_vec();
+        reversed_edges.reverse();
+        let report = cycle_report(&paths, &reversed_edges);
+        let mut shuffled = report.clone();
+        shuffled.files.reverse();
+        for candidate in [&report, &shuffled] {
+            let adjacency = file_adjacency(candidate);
+            assert_eq!(cycle_components(candidate, &adjacency), expected);
+        }
+
+        let health = compute_health(&report);
+        assert_eq!(health.metrics.architecture.cycles, expected);
+    }
+
+    #[test]
+    fn cycle_components_empty_for_acyclic_self_loop_and_isolated_files() {
+        let report = cycle_report(
+            &["a.rs", "b.rs", "c.rs", "d.rs"],
+            &[(0, 1), (1, 2), (0, 2), (3, 3)],
+        );
+        let adjacency = file_adjacency(&report);
+        assert!(cycle_components(&report, &adjacency).is_empty());
+        assert!(cycle_components(&cycle_report(&[], &[]), &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn cycle_components_handles_long_chain_without_recursion() {
+        let names: Vec<String> = (0..20_000).map(|i| format!("f{i:05}.rs")).collect();
+        let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut edges: Vec<(usize, usize)> = (0..paths.len() - 1).map(|i| (i, i + 1)).collect();
+        edges.push((paths.len() - 1, 0));
+        let report = cycle_report(&paths, &edges);
+        let adjacency = file_adjacency(&report);
+        let cycles = cycle_components(&report, &adjacency);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), paths.len());
     }
 
     fn file(file_id: usize, path: &str) -> FileFact {
